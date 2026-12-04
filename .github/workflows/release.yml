@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.0)"
+        required: true
+        type: string
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_suffix }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_suffix: windows-x86_64
+            bin: wml.exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset_suffix: windows-aarch64
+            bin: wml.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_suffix: linux-x86_64
+            bin: wml
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            asset_suffix: linux-aarch64
+            bin: wml
+            cross_linux_arm: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_suffix: macos-x86_64
+            bin: wml
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_suffix: macos-aarch64
+            bin: wml
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux aarch64 cross-compiler
+        if: matrix.cross_linux_arm == true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu zip
+
+      - name: Build release binary (Linux aarch64 cross)
+        if: matrix.cross_linux_arm == true
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        if: matrix.cross_linux_arm != true
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package ZIP (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ZIP_NAME="wml-${TAG}-${{ matrix.asset_suffix }}.zip"
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
+          chmod +x "stage/${{ matrix.bin }}"
+          cp LICENSE stage/LICENSE
+          (cd stage && zip -9 "../dist/${ZIP_NAME}" "${{ matrix.bin }}" LICENSE)
+
+      - name: Package ZIP (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipName = "wml-$tag-${{ matrix.asset_suffix }}.zip"
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
+          Copy-Item "LICENSE" "stage/LICENSE"
+          Compress-Archive -Path "stage/${{ matrix.bin }}", "stage/LICENSE" -DestinationPath "dist/$zipName" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum *.zip > SHA256SUMS.txt
+
+      - name: Generate Release Notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          cat <<EOF > release_notes.md
+          ## WML ${TAG}
+
+          > [!WARNING]
+          > **macOS 版本未经过实机测试**：作者目前没有 macOS 设备，macOS（\`x86_64\` / \`aarch64\`）压缩包由 GitHub Actions 自动编译生成，尚未实机验证。欢迎 macOS 用户测试并通过 Issue 反馈问题！
+          >
+          > **Untested on macOS**: macOS (\`x86_64\` / \`aarch64\`) packages are built automatically via GitHub Actions and have not been tested on physical macOS hardware by the maintainer. Feedback and bug reports from macOS users are welcome!
+
+          ### 发行包说明 / Release Packages
+
+          每个 \`.zip\` 压缩包均包含可执行文件本体（\`wml\` 或 \`wml.exe\`）及 GNU GPL-3.0 开源许可证（\`LICENSE\`）：
+
+          | 平台 / Platform | 架构 / Arch | 压缩包 / Archive | 状态 / Status |
+          | :--- | :--- | :--- | :--- |
+          | Windows | x86_64 | \`wml-${TAG}-windows-x86_64.zip\` | 已测试 / Tested |
+          | Windows | ARM64 (aarch64) | \`wml-${TAG}-windows-aarch64.zip\` | 自动构建 / Auto-built |
+          | Linux | x86_64 | \`wml-${TAG}-linux-x86_64.zip\` | 已测试 / Tested |
+          | Linux | ARM64 (aarch64) | \`wml-${TAG}-linux-aarch64.zip\` | 自动构建 / Auto-built |
+          | macOS | Intel (x86_64) | \`wml-${TAG}-macos-x86_64.zip\` | **未实机测试 / Untested** |
+          | macOS | Apple Silicon (aarch64) | \`wml-${TAG}-macos-aarch64.zip\` | **未实机测试 / Untested** |
+
+          完整校验和见 \`SHA256SUMS.txt\`。详细功能变更请查看 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${TAG}/CHANGELOG.md)。
+
+          ### 开源协议 / License
+
+          本项目采用 [GNU General Public License v3.0 (GPL-3.0)](https://github.com/${{ github.repository }}/blob/${TAG}/LICENSE) 开源许可协议。
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "WML ${TAG}" --notes-file release_notes.md
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "WML ${TAG}" \
+              --notes-file release_notes.md
+          fi

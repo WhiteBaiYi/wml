@@ -2,6 +2,7 @@
 name = "wml"
 version = "0.2.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "Cross-platform command-line Minecraft launcher written in Rust"
 readme = "README.md"
 

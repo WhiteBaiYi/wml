@@ -110,3 +110,9 @@ wml log export
 ## Official Microsoft Login
 
 Offline login is enabled by default. The authentication module includes hooks for Microsoft / Mojang official login, ready to be activated once the project's Azure `msa_client_id` receives Mojang Minecraft Services allowlist approval.
+
+---
+
+## License
+
+WML is licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE). GitHub Releases automatically provide `.zip` archives (binary + `LICENSE`) for Windows, Linux, and macOS (`x86_64` / `aarch64`); note that macOS builds are auto-built via GitHub Actions and untested on physical macOS hardware.
