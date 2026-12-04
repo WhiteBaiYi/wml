@@ -1,0 +1,409 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::process::Command;
+
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+fn wml_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_wml")
+}
+
+#[test]
+fn cli_help_and_version_work() {
+    let out = Command::new(wml_bin())
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("launch (r,run,start)"));
+    assert!(stdout.contains("install (i,add)"));
+    assert!(!stdout.contains("[aliases:"));
+
+    let ver = Command::new(wml_bin())
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("wml"));
+}
+
+#[test]
+fn bare_wml_first_run_shows_help_and_bad_command_hints_subcommand_help() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // First-run bare `wml` with no default instance shows clean help
+    let out = Command::new(wml_bin())
+        .arg("--dir")
+        .arg(tmp.path())
+        .output()
+        .expect("run bare wml");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Commands:"));
+    assert!(stdout.contains("launch (r,run,start)"));
+
+    // Invalid subcommand usage (`wml i` without `<VERSION>`) hints `wml i --help`
+    let bad = Command::new(wml_bin())
+        .args(["--lang", "en", "--dir"])
+        .arg(tmp.path())
+        .arg("i")
+        .output()
+        .expect("run wml i");
+    assert_eq!(bad.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("wml i --help"), "stderr was: {stderr}");
+
+    // Chinese help and contextual error hint via `--lang zh`
+    let zh_help = Command::new(wml_bin())
+        .args(["--lang", "zh", "--help"])
+        .output()
+        .expect("run --lang zh --help");
+    assert!(zh_help.status.success());
+    let zh_stdout = String::from_utf8_lossy(&zh_help.stdout);
+    assert!(zh_stdout.contains("跨平台命令行 Minecraft 启动器"));
+    assert!(zh_stdout.contains("命令:"));
+    assert!(zh_stdout.contains("launch (r,run,start)"));
+
+    let zh_bad = Command::new(wml_bin())
+        .args(["--lang", "zh", "--dir"])
+        .arg(tmp.path())
+        .arg("i")
+        .output()
+        .expect("run zh bad");
+    assert_eq!(zh_bad.status.code(), Some(2));
+    let zh_stderr = String::from_utf8_lossy(&zh_bad.stderr);
+    assert!(zh_stderr.contains("提示:"));
+    assert!(zh_stderr.contains("wml i --help"));
+}
+
+#[test]
+fn config_account_list_and_logs_export_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    // 1. config path --json
+    let path_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["--json", "cfg", "path"])
+        .output()
+        .expect("cfg path");
+    assert!(path_out.status.success());
+    let path_json: serde_json::Value =
+        serde_json::from_slice(&path_out.stdout).expect("valid json");
+    assert_eq!(path_json["data_dir"], dir.to_string_lossy().as_ref());
+
+    // 2. config set & get
+    let set_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["cfg", "set", "max_memory_mb", "4096"])
+        .output()
+        .expect("cfg set");
+    assert!(set_out.status.success());
+
+    let get_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["cfg", "get", "max_memory_mb"])
+        .output()
+        .expect("cfg get");
+    assert!(get_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&get_out.stdout).trim(), "4096");
+
+    // 3. account add-offline & list --json
+    let acc_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["acc", "add-offline", "Notch"])
+        .output()
+        .expect("acc add");
+    assert!(acc_out.status.success());
+    assert!(String::from_utf8_lossy(&acc_out.stdout).contains("b50ad385829d3141a2167e7d7539ba7f"));
+
+    let acc_ls = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["--json", "acc", "ls"])
+        .output()
+        .expect("acc ls");
+    assert!(acc_ls.status.success());
+    let accounts: serde_json::Value =
+        serde_json::from_slice(&acc_ls.stdout).expect("accounts json");
+    assert!(accounts.as_array().expect("array").len() >= 2);
+
+    // 4. list empty instances --json
+    let ls_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["--json", "ls"])
+        .output()
+        .expect("ls");
+    assert!(ls_out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ls_out.stdout).expect("json"),
+        serde_json::json!([])
+    );
+
+    // 5. logs export creates valid standardized zip bundle
+    let bundle_path = dir.join("custom-bundle.zip");
+    let log_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["log", "export", "-o"])
+        .arg(&bundle_path)
+        .output()
+        .expect("log export");
+    assert!(log_out.status.success());
+    assert!(bundle_path.is_file());
+
+    let mut zip = ZipArchive::new(File::open(&bundle_path).expect("open zip")).expect("zip");
+    assert!(zip.by_name("summary.json").is_ok());
+    assert!(zip.by_name("wml.log").is_ok());
+}
+
+#[test]
+fn modpack_inspect_detects_modrinth_and_curseforge_archives() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Create a minimal .mrpack
+    let mrpack = tmp.path().join("demo.mrpack");
+    {
+        let mut w = ZipWriter::new(File::create(&mrpack).expect("create"));
+        w.start_file("modrinth.index.json", SimpleFileOptions::default())
+            .expect("start");
+        w.write_all(
+            br#"{
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "1.0.0",
+                "name": "Demo Pack",
+                "files": [],
+                "dependencies": {
+                    "minecraft": "1.21.4",
+                    "neoforge": "21.4.120"
+                }
+            }"#,
+        )
+        .expect("write");
+        w.finish().expect("finish");
+    }
+
+    let out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(tmp.path())
+        .args(["--json", "mp", "inspect"])
+        .arg(&mrpack)
+        .output()
+        .expect("mp inspect");
+    assert!(out.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(info["archive_format"], "zip");
+    assert_eq!(info["modpack_type"], "modrinth");
+    assert_eq!(info["minecraft_version"], "1.21.4");
+    assert_eq!(info["loader"], "neoforge");
+    assert_eq!(info["loader_version"], "21.4.120");
+}
+
+#[test]
+fn dry_run_launch_works_with_bare_wml_and_named_instance() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    // Seed a minimal installed instance on disk (no network needed)
+    let inst_dir = dir.join("versions").join("test-inst");
+    fs::create_dir_all(&inst_dir).expect("mkdir");
+    fs::write(
+        inst_dir.join("version.json"),
+        r#"{
+            "id": "1.21.4",
+            "mainClass": "net.minecraft.client.main.Main",
+            "arguments": {
+                "jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"],
+                "game": ["--username", "${auth_player_name}", "--version", "${version_name}", "--gameDir", "${game_directory}"]
+            },
+            "javaVersion": { "component": "java-runtime-delta", "majorVersion": 21 },
+            "libraries": []
+        }"#,
+    )
+    .expect("write version.json");
+    fs::write(inst_dir.join("1.21.4.jar"), b"fake-jar").expect("write jar");
+    fs::write(
+        dir.join("instances.json"),
+        r#"{
+            "instances": {
+                "test-inst": {
+                    "name": "test-inst",
+                    "minecraft_version": "1.21.4",
+                    "loader": "vanilla",
+                    "version_id": "1.21.4",
+                    "isolated": true,
+                    "created_at": "2026-12-03T00:00:00Z"
+                }
+            }
+        }"#,
+    )
+    .expect("write instances.json");
+
+    // Select by numeric ID (auto-backfilled ID 1)
+    let sel = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["select", "1"])
+        .output()
+        .expect("select by id");
+    assert!(
+        sel.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sel.stderr)
+    );
+
+    // Add alias via numeric ID: `wml al add 1 surv`
+    let add_al = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["al", "add", "1", "surv"])
+        .output()
+        .expect("al add");
+    assert!(
+        add_al.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_al.stderr)
+    );
+
+    // Reject purely numeric or reserved command aliases
+    let bad_num = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["al", "add", "1", "999"])
+        .output()
+        .expect("bad num alias");
+    assert!(!bad_num.status.success());
+
+    let bad_cmd = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["al", "add", "1", "ls"])
+        .output()
+        .expect("bad cmd alias");
+    assert!(!bad_cmd.status.success());
+
+    // Bare `wml --dry-run --json` launches selected instance!
+    let bare = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["--json", "--dry-run"])
+        .output()
+        .expect("bare dry-run");
+    assert!(
+        bare.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&bare.stdout).expect("json");
+    assert_eq!(plan["instance"], "test-inst");
+    let args = plan["args"].as_array().expect("args array");
+    assert!(args.iter().any(|a| a == "net.minecraft.client.main.Main"));
+    assert!(args.iter().any(|a| a == "Player"));
+
+    // Launch by numeric ID: `wml 1 --dry-run`
+    let by_id = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["1", "--dry-run", "--json"])
+        .output()
+        .expect("launch by id");
+    assert!(by_id.status.success());
+    let by_id_json: serde_json::Value = serde_json::from_slice(&by_id.stdout).expect("json");
+    assert_eq!(by_id_json["instance"], "test-inst");
+
+    // Launch by alias: `wml surv --dry-run -u Alex`
+    let by_alias = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["surv", "--dry-run", "-u", "Alex"])
+        .output()
+        .expect("launch by alias");
+    assert!(by_alias.status.success());
+    let stdout = String::from_utf8_lossy(&by_alias.stdout);
+    assert!(stdout.contains("--username Alex"));
+
+    // `wml ls` displays ID and ALIASES
+    let ls_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .arg("ls")
+        .output()
+        .expect("ls");
+    assert!(ls_out.status.success());
+    let ls_text = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(ls_text.contains("ID"));
+    assert!(ls_text.contains("ALIASES"));
+    assert!(ls_text.contains("surv"));
+
+    // Remove alias cleanly
+    let rm_al = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["al", "rm", "surv"])
+        .output()
+        .expect("al rm");
+    assert!(rm_al.status.success());
+
+    // Extract a generic .tar.gz archive directly into `test-inst`
+    let tgz_path = dir.join("extras.tar.gz");
+    {
+        let f = File::create(&tgz_path).expect("create tgz");
+        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        let data = b"hello-config";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "config/demo.txt", &data[..])
+            .expect("append");
+        builder.finish().expect("finish");
+    }
+    let mp_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["mp", "i"])
+        .arg(&tgz_path)
+        .args(["--into", "test-inst"])
+        .output()
+        .expect("mp install generic");
+    assert!(
+        mp_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&mp_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(inst_dir.join("config").join("demo.txt")).expect("read extracted"),
+        "hello-config"
+    );
+
+    // Launching fake jar directly should exit non-zero and auto-create a compressed error bundle
+    let crash_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["test-inst", "--with-log"])
+        .output()
+        .expect("launch fake jar");
+    assert!(!crash_out.status.success());
+    let crash_stderr = String::from_utf8_lossy(&crash_out.stderr);
+    assert!(
+        crash_stderr.contains("exited abnormally"),
+        "unexpected stderr: {crash_stderr}"
+    );
+    let bundles: Vec<_> = fs::read_dir(dir.join("logs"))
+        .expect("logs dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "zip").unwrap_or(false))
+        .collect();
+    assert!(!bundles.is_empty(), "expected automatic error zip bundle");
+}
+
