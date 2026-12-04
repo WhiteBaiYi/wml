@@ -38,8 +38,8 @@ impl AppContext {
         Downloader::new(self.config.max_concurrent_downloads)
     }
 
-    pub fn mirror(&self, cli_override: Option<crate::config::DownloadSource>) -> MirrorConfig {
-        MirrorConfig::new(cli_override.unwrap_or(self.config.download_source))
+    pub fn mirror(&self) -> MirrorConfig {
+        MirrorConfig::official()
     }
 
     pub fn reporter(&self, total_steps: usize) -> StepReporter {
@@ -95,7 +95,7 @@ pub async fn dispatch(cli: Cli, ctx: &mut AppContext) -> Result<()> {
             force,
         }) => {
             let downloader = ctx.downloader()?;
-            let mirror = ctx.mirror(cli.mirror);
+            let mirror = ctx.mirror();
             let reporter = ctx.reporter(install_step_count(loader));
             let display_name = name
                 .as_deref()
@@ -106,12 +106,12 @@ pub async fn dispatch(cli: Cli, ctx: &mut AppContext) -> Result<()> {
                 });
             reporter.header(&if crate::i18n::is_zh() {
                 format!(
-                    "开始安装 '{display_name}' (Minecraft {version}, 加载器: {loader}, 镜像源: {})",
+                    "开始安装 '{display_name}' (Minecraft {version}, 加载器: {loader}, 下载源: {})",
                     mirror.source
                 )
             } else {
                 format!(
-                    "Installing '{display_name}' (Minecraft {version}, loader: {loader}, mirror: {})",
+                    "Installing '{display_name}' (Minecraft {version}, loader: {loader}, source: {})",
                     mirror.source
                 )
             });
@@ -194,8 +194,7 @@ pub async fn dispatch(cli: Cli, ctx: &mut AppContext) -> Result<()> {
             limit,
         }) => {
             if remote {
-                handle_remote_versions(filter, None, None, search.as_deref(), limit, cli.mirror, ctx)
-                    .await
+                handle_remote_versions(filter, None, None, search.as_deref(), limit, ctx).await
             } else {
                 handle_list_local(ctx)
             }
@@ -213,12 +212,11 @@ pub async fn dispatch(cli: Cli, ctx: &mut AppContext) -> Result<()> {
                 mc_version.as_deref(),
                 search.as_deref(),
                 limit,
-                cli.mirror,
                 ctx,
             )
             .await
         }
-        Some(Commands::Modpack { action }) => handle_modpack(action, cli.mirror, ctx).await,
+        Some(Commands::Modpack { action }) => handle_modpack(action, ctx).await,
         Some(Commands::Alias { action }) => handle_alias(action, ctx),
         Some(Commands::Select { instance }) => {
             let resolved = ctx.registry.resolve(&instance)?.clone();
@@ -474,11 +472,10 @@ async fn handle_remote_versions(
     mc_version: Option<&str>,
     search: Option<&str>,
     limit: usize,
-    mirror_override: Option<crate::config::DownloadSource>,
     ctx: &AppContext,
 ) -> Result<()> {
     let downloader = ctx.downloader()?;
-    let mirror = ctx.mirror(mirror_override);
+    let mirror = ctx.mirror();
     let reporter = ctx.reporter(1);
 
     if let Some(loader_kind) = loader {
@@ -559,11 +556,7 @@ async fn handle_remote_versions(
     Ok(())
 }
 
-async fn handle_modpack(
-    action: ModpackCommands,
-    mirror_override: Option<crate::config::DownloadSource>,
-    ctx: &mut AppContext,
-) -> Result<()> {
+async fn handle_modpack(action: ModpackCommands, ctx: &mut AppContext) -> Result<()> {
     match action {
         ModpackCommands::Inspect { archive } => {
             let info = inspect_modpack(&archive, &ctx.paths)?;
@@ -600,10 +593,10 @@ async fn handle_modpack(
             force,
         } => {
             let downloader = ctx.downloader()?;
-            let mirror = ctx.mirror(mirror_override);
+            let mirror = ctx.mirror();
             let reporter = ctx.reporter(9);
             reporter.header(&format!(
-                "Installing archive '{}' (mirror: {})",
+                "Installing archive '{}' (source: {})",
                 archive.display(),
                 mirror.source
             ));

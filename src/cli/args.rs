@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 
-use crate::config::DownloadSource;
 use crate::i18n::LanguageSetting;
 use crate::minecraft::{LoaderKind, VersionFilter};
 
@@ -35,15 +34,6 @@ pub struct Cli {
         help_heading = "Global Options"
     )]
     pub dir: Option<PathBuf>,
-
-    /// Download mirror source override
-    #[arg(
-        long = "mirror",
-        global = true,
-        value_enum,
-        help_heading = "Global Options"
-    )]
-    pub mirror: Option<DownloadSource>,
 
     /// Output machine-readable JSON to stdout where supported
     #[arg(long = "json", global = true, help_heading = "Global Options")]

@@ -20,13 +20,6 @@ use crate::minecraft::version::Library;
 use crate::minecraft::{LoaderKind, RuleContext, VersionMetadata};
 
 #[derive(Debug, Deserialize)]
-struct BmclForgeVersion {
-    version: String,
-    #[serde(default)]
-    branch: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct NeoForgeVersionsResp {
     versions: Vec<String>,
 }
@@ -79,60 +72,32 @@ pub async fn list_forge_versions(
     mirror: &MirrorConfig,
 ) -> Result<Vec<LoaderVersionSummary>> {
     let api_url = mirror.forge_versions_api(mc_version);
-    if api_url.ends_with(".xml") {
-        let xml = downloader
-            .get_text(&api_url)
-            .await
-            .map_err(|e| WmlError::Loader {
-                loader: "forge".into(),
-                message: format!("failed to fetch Forge Maven metadata: {e}"),
-            })?;
-        let re = Regex::new(r"<version>([^<]+)</version>").map_err(|e| WmlError::Loader {
+    let xml = downloader
+        .get_text(&api_url)
+        .await
+        .map_err(|e| WmlError::Loader {
             loader: "forge".into(),
-            message: e.to_string(),
+            message: format!("failed to fetch Forge Maven metadata: {e}"),
         })?;
-        let prefix = format!("{mc_version}-");
-        let mut versions: Vec<LoaderVersionSummary> = re
-            .captures_iter(&xml)
-            .filter_map(|c| c.get(1).map(|m| m.as_str()))
-            .filter(|v| v.starts_with(&prefix))
-            .map(|v| {
-                let short = v.strip_prefix(&prefix).unwrap_or(v).to_string();
-                LoaderVersionSummary {
-                    version: short,
-                    stable: true,
-                }
-            })
-            .collect();
-        versions.reverse();
-        Ok(versions)
-    } else {
-        let list: Vec<BmclForgeVersion> =
-            downloader
-                .get_json(&api_url)
-                .await
-                .map_err(|e| WmlError::Loader {
-                    loader: "forge".into(),
-                    message: format!("failed to fetch Forge versions from mirror: {e}"),
-                })?;
-        let mut out: Vec<LoaderVersionSummary> = list
-            .into_iter()
-            .map(|item| {
-                let ver = match item.branch {
-                    Some(b) if !b.is_empty() && !item.version.ends_with(&b) => {
-                        format!("{}-{b}", item.version)
-                    }
-                    _ => item.version,
-                };
-                LoaderVersionSummary {
-                    version: ver,
-                    stable: true,
-                }
-            })
-            .collect();
-        out.reverse();
-        Ok(out)
-    }
+    let re = Regex::new(r"<version>([^<]+)</version>").map_err(|e| WmlError::Loader {
+        loader: "forge".into(),
+        message: e.to_string(),
+    })?;
+    let prefix = format!("{mc_version}-");
+    let mut versions: Vec<LoaderVersionSummary> = re
+        .captures_iter(&xml)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .filter(|v| v.starts_with(&prefix))
+        .map(|v| {
+            let short = v.strip_prefix(&prefix).unwrap_or(v).to_string();
+            LoaderVersionSummary {
+                version: short,
+                stable: true,
+            }
+        })
+        .collect();
+    versions.reverse();
+    Ok(versions)
 }
 
 /// Lists available NeoForge versions for a given Minecraft version (newest first).
