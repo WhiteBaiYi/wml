@@ -19,3 +19,4 @@
 - 支持可选实时游戏日志输出（`--with-log`）与标准化 `.zip` 压缩错误诊断日志包（崩溃自动打包及 `wml log export` 手动导出）。
 - 内置官方源与 BMCLAPI 镜像源切换。
 - 支持默认离线账号管理与标准离线 UUID 生成。
+- 新增基于 GitHub Actions 的 Windows / Linux / macOS（x86_64 & aarch64）全架构自动编译与 Release ZIP 打包发布（含程序本体与 GPL-3.0 许可证）。

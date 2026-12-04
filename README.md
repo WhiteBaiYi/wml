@@ -110,3 +110,9 @@ wml log export
 ## 关于正版（微软）登录
 
 当前版本默认采用**离线登录**。微软正版登录接口已在账号模块预留，待项目完成 Mojang Minecraft Services 应用白名单申请并配置 `msa_client_id` 后即可接入。
+
+---
+
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源。Releases 中提供 Windows、Linux、macOS（x86_64 / aarch64）的自动构建压缩包（含可执行文件本体与 `LICENSE`）；其中 macOS 发行包由 GitHub Actions 自动编译，尚未经过作者实机测试。
