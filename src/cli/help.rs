@@ -232,12 +232,13 @@ pub fn render_command_help(cmd: &Command, invoked_path: &[String]) -> String {
         if zh {
             out.push_str("\n示例:\n");
             out.push_str("  wml                                     启动默认实例（首次运行则展示帮助）\n");
+            out.push_str("  wml acc login                           通过官方账号登录并验证游戏所有权\n");
             out.push_str("  wml 1                                   通过数字 ID 直接启动 1 号实例\n");
             out.push_str("  wml nf --with-log                       通过别名 'nf' 启动并实时输出游戏日志\n");
             out.push_str("  wml i 1.21.4 -l neoforge -a nf --select 安装 NeoForge 1.21.4，别名 nf 并设为默认\n");
             out.push_str("  wml al add 1 survival                   为 1 号实例添加别名 'survival'\n");
             out.push_str("  wml ls                                  列举本地已安装实例（含 ID 与别名）\n");
-            out.push_str("  wml ver --type release --limit 15       查看近期官方 Minecraft 正式版\n");
+            out.push_str("  wml ver --type release --limit 15       查看近期官方正式版\n");
             out.push_str("  wml mp i pack.mrpack -a pack --select   安装 Modrinth / CurseForge / 7z / tar.gz 整合包\n");
             out.push_str("  wml log export                          导出标准化压缩诊断日志包 (.zip)\n");
         } else if let Some(after) = cmd.get_after_help() {
@@ -252,17 +253,17 @@ pub fn render_command_help(cmd: &Command, invoked_path: &[String]) -> String {
 
 fn translate_about(cmd_name: &str) -> Option<&'static str> {
     match cmd_name {
-        "wml" => Some("WML - 跨平台命令行 Minecraft 启动器"),
-        "launch" => Some("直接启动已安装的 Minecraft 实例（支持名称、别名或数字 ID）"),
-        "install" => Some("安装原版或带 Fabric / Quilt / Forge / NeoForge 的 Minecraft 实例"),
-        "list" => Some("列举本地已安装实例（含 ID 与别名），加 --remote 可查远端版本"),
-        "versions" => Some("列举远端可用的 Minecraft 版本或 Mod 加载器版本"),
+        "wml" => Some("WML - 跨平台命令行游戏启动器"),
+        "launch" => Some("直接启动已安装的游戏实例（需先完成正版账号认证与所有权校验）"),
+        "install" => Some("安装原版或带 Fabric / Quilt / Forge / NeoForge 的游戏实例"),
+        "list" => Some("列举本地已安装实例（含 ID、别名与状态），加 --remote 可查远端版本"),
+        "versions" => Some("列举远端可用的游戏版本或 Mod 加载器版本"),
         "modpack" => Some("检查或安装多格式整合包与压缩包（.mrpack/.zip/.tar.gz/.7z）"),
         "alias" => Some("管理已安装实例的自定义别名"),
         "select" => Some("设置直接输入 `wml` 时默认启动的实例（支持名称、别名或 ID）"),
         "info" => Some("查看已安装实例的详细信息（支持名称、别名或 ID）"),
         "remove" => Some("删除已安装实例及其目录文件（支持名称、别名或 ID）"),
-        "account" => Some("管理玩家账号（默认离线登录，预留微软正版接口）"),
+        "account" => Some("管理已认证的玩家账号（启动前必须验证正版所有权）"),
         "config" => Some("查看或修改持久化配置项"),
         "logs" => Some("查看、清理或导出标准化压缩错误诊断日志包"),
         _ => None,
@@ -274,13 +275,13 @@ fn translate_subcommand(parent: &str, name: &str) -> Option<&'static str> {
         ("wml", "launch") => Some("直接启动已安装实例（支持名称、别名或 ID）"),
         ("wml", "install") => Some("安装原版或 Fabric / Quilt / Forge / NeoForge 实例"),
         ("wml", "list") => Some("列举本地实例（含 ID 与别名），或加 --remote 查远端"),
-        ("wml", "versions") => Some("列举远端 Minecraft 或 Mod 加载器版本"),
+        ("wml", "versions") => Some("列举远端游戏版本或 Mod 加载器版本"),
         ("wml", "modpack") => Some("检查或安装整合包与压缩包（.mrpack/.zip/.tar.gz/.7z）"),
         ("wml", "alias") => Some("管理实例自定义别名（增删查）"),
         ("wml", "select") => Some("设置输入 `wml` 默认启动的实例（支持名称/别名/ID）"),
         ("wml", "info") => Some("查看实例详细信息（支持名称/别名/ID）"),
         ("wml", "remove") => Some("删除已安装实例及其文件（支持名称/别名/ID）"),
-        ("wml", "account") => Some("管理玩家账号（默认离线登录）"),
+        ("wml", "account") => Some("管理官方认证账号与正版所有权状态"),
         ("wml", "config") => Some("查看或修改 WML 持久化配置"),
         ("wml", "logs") => Some("查看与导出标准化压缩错误诊断日志包"),
         ("modpack", "install") => Some("安装整合包或解压压缩包到实例"),
@@ -288,11 +289,12 @@ fn translate_subcommand(parent: &str, name: &str) -> Option<&'static str> {
         ("alias", "add") => Some("为实例添加别名（例：`wml al add 1 nf`）"),
         ("alias", "remove") => Some("删除已存在的实例别名"),
         ("alias", "list") => Some("列举所有或指定实例的别名"),
-        ("account", "list") => Some("列举已保存的玩家账号"),
-        ("account", "add-offline") => Some("新增（或切换）离线账号"),
-        ("account", "select") => Some("切换当前激活的玩家账号"),
-        ("account", "remove") => Some("删除已保存的玩家账号"),
-        ("account", "microsoft") => Some("微软正版登录（需完成 Mojang 白名单配置后启用）"),
+        ("account", "login") => Some("通过官方 OAuth2 设备码登录并校验游戏所有权"),
+        ("account", "refresh") => Some("刷新当前账号令牌并重新校验游戏所有权"),
+        ("account", "status") => Some("查看当前账号认证与所有权校验状态"),
+        ("account", "list") => Some("列举已认证的玩家账号"),
+        ("account", "select") => Some("切换当前激活的已认证账号"),
+        ("account", "remove") => Some("退出登录并移除已保存账号"),
         ("config", "show") => Some("显示全部配置项及当前值"),
         ("config", "get") => Some("获取单个配置项的值"),
         ("config", "set") => Some("修改单个配置项的值"),
@@ -314,26 +316,25 @@ fn translate_arg(cmd: &str, arg_id: &str) -> Option<&'static str> {
         (_, "quiet") => Some("静默模式：隐藏进度条与非必要提示"),
         (_, "verbose") => Some("提高诊断日志级别（-v 信息，-vv 调试）"),
         (_, "no_color") => Some("禁用终端 ANSI 彩色输出"),
-        (_, "with_log") => Some("启动游戏时在终端实时输出 Minecraft 日志"),
+        (_, "with_log") => Some("启动游戏时在终端实时输出游戏日志"),
         (_, "no_log") => Some("禁用终端实时日志输出（即使配置中已开启）"),
         (_, "java") => Some("指定本次使用的 Java 可执行文件路径"),
         (_, "memory") => Some("指定本次启动的最大 JVM 堆内存（单位 MiB）"),
-        (_, "username") => Some("临时覆盖本次启动的离线用户名"),
         (_, "no_isolate") => Some("关闭版本隔离（与根目录共享游戏文件）"),
-        (_, "dry_run") => Some("仅打印完整 Java 启动命令与参数，不真正启动游戏"),
-        ("install", "version") => Some("Minecraft 版本号（如 1.21.4、1.12.2、b1.7.3、latest）"),
+        (_, "dry_run") => Some("仅打印已脱敏的 Java 启动命令与参数，不真正启动游戏"),
+        ("install", "version") => Some("目标版本号（如 1.21.4、1.12.2、b1.7.3、latest）"),
         ("install", "name") => Some("自定义实例名称（默认 `<版本>` 或 `<加载器>-<版本>`）"),
         ("install", "aliases") => Some("为实例添加一个或多个短别名（可重复传入）"),
         ("install", "loader") => Some("选择要安装的 Mod 加载器"),
         ("install", "loader_version") => Some("指定 Mod 加载器版本（默认最新稳定版）"),
         ("install", "select") => Some("安装完成后设为默认实例（直接输入 `wml` 启动）"),
         ("install", "force") => Some("若同名实例已存在则强制覆盖"),
-        ("list", "remote") => Some("列举远端可安装的 Minecraft 版本而非本地实例"),
+        ("list", "remote") => Some("列举远端可安装的版本而非本地实例"),
         ("list", "filter") | ("versions", "filter") => Some("按版本时期/类型筛选"),
         ("list", "search") | ("versions", "search") => Some("按关键词筛选版本号"),
         ("list", "limit") | ("versions", "limit") => Some("最多显示条数（versions 中填 0 不限制）"),
         ("versions", "loader") => Some("改为查询指定 Mod 加载器的可用版本"),
-        ("versions", "mc_version") => Some("查询 `--loader` 版本时对应的 Minecraft 版本"),
+        ("versions", "mc_version") => Some("查询 `--loader` 版本时对应的游戏版本"),
         ("install", "archive") | ("inspect", "archive") => Some("整合包或压缩包文件路径"),
         ("install", "into") => Some("将通用压缩包直接解压到已有实例（名称/别名/ID）"),
         ("add", "alias") | ("remove", "alias") => Some("实例别名（不可为纯数字或内置命令名）"),
@@ -476,7 +477,7 @@ mod tests {
         let help_zh = render_root_help();
         assert!(help_zh.contains("launch (r,run,start)"));
         assert!(help_zh.contains("命令:"));
-        assert!(help_zh.contains("跨平台命令行 Minecraft 启动器"));
+        assert!(help_zh.contains("跨平台命令行游戏启动器"));
         set_language(Language::En);
     }
 

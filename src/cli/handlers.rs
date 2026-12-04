@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde_json::json;
 
-use crate::auth::{begin_microsoft_login, Account};
+use crate::auth::{login_microsoft_device_code, refresh_microsoft_account, resolve_client_id};
 use crate::cli::args::{
     AccountCommands, AliasCommands, Cli, Commands, ConfigCommands, LaunchArgs, LogsCommands,
     ModpackCommands,
@@ -15,10 +15,10 @@ use crate::download::{Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
 use crate::launch::{build_launch_plan, resolve_java, run_minecraft, BuildLaunchOptions, RunOptions};
 use crate::loader::{install_instance, install_step_count, list_loader_versions, InstallRequest};
-use crate::logging::bundle::{create_error_bundle, BundleInput};
+use crate::logging::bundle::{create_error_bundle, redact_sensitive_args, BundleInput};
 use crate::logging::LogSession;
 use crate::minecraft::{
-    InstanceRegistry, LoaderKind, VersionFilter, VersionManifest, VersionMetadata,
+    InstallState, InstanceRegistry, LoaderKind, VersionFilter, VersionManifest, VersionMetadata,
 };
 use crate::modpack::{inspect_modpack, install_modpack, ModpackInstallOptions};
 use crate::ui::StepReporter;
@@ -243,7 +243,7 @@ pub async fn dispatch(cli: Cli, ctx: &mut AppContext) -> Result<()> {
         }
         Some(Commands::Info { instance }) => handle_info(instance.as_deref(), ctx),
         Some(Commands::Remove { instance, yes }) => handle_remove(&instance, yes, ctx),
-        Some(Commands::Account { action }) => handle_account(action, ctx),
+        Some(Commands::Account { action }) => handle_account(action, ctx).await,
         Some(Commands::Config { action }) => handle_config(action, ctx),
         Some(Commands::Logs { action }) => handle_logs(action, ctx),
     }
@@ -260,16 +260,39 @@ async fn handle_launch(args: &LaunchArgs, ctx: &mut AppContext) -> Result<()> {
     };
 
     let instance = ctx.registry.resolve(&target_query)?.clone();
+    if instance.state != InstallState::Ready {
+        return Err(WmlError::Launch(if crate::i18n::is_zh() {
+            format!(
+                "实例 '{}' (ID: {}) 尚未安装完成（当前状态：{}），无法启动。请重新运行安装命令继续修复，或运行 `wml rm {}` 清理残留文件。",
+                instance.name, instance.id, instance.state, instance.id
+            )
+        } else {
+            format!(
+                "instance '{}' (ID: {}) is incomplete (state: {}) and cannot be launched. Re-run install to resume, or run `wml rm {}` to clean it up.",
+                instance.name, instance.id, instance.state, instance.id
+            )
+        }));
+    }
+
+    // Mandatory authentication and game ownership verification gate before launch.
+    let mut account = ctx.config.active_account()?.clone();
+    if !account.is_token_valid() {
+        let client_id = resolve_client_id(ctx.config.msa_client_id.as_deref())?;
+        let reporter = ctx.reporter(1);
+        let spin = reporter.spinner(crate::i18n::tr(
+            "Refreshing account session & verifying game ownership...",
+            "正在刷新登录令牌并校验正版游戏所有权...",
+        ));
+        let refreshed_res = refresh_microsoft_account(&client_id, &account.refresh_token).await;
+        spin.finish_and_clear();
+        let refreshed = refreshed_res?;
+        ctx.config.upsert_account(refreshed.clone());
+        ctx.config.save(&ctx.paths.config_file())?;
+        account = refreshed;
+    }
+
     let version_json_path = instance.version_json_path(&ctx.paths);
     let version_meta = VersionMetadata::load_file(&version_json_path)?;
-
-    let account = match &args.username {
-        Some(u) => {
-            crate::config::validate_username(u)?;
-            Account::offline(u)
-        }
-        None => ctx.config.active_account(),
-    };
 
     let explicit_java = args
         .java
@@ -290,22 +313,25 @@ async fn handle_launch(args: &LaunchArgs, ctx: &mut AppContext) -> Result<()> {
     })?;
 
     if args.dry_run {
-        let full = plan.full_args();
+        let redacted = redact_sensitive_args(&plan.full_args());
         if ctx.json {
             println!(
                 "{}",
                 json!({
                     "instance": instance.name,
+                    "account": account.username,
+                    "ownership_verified": account.ownership_verified,
                     "java": java.path,
                     "java_version": java.raw_version,
                     "working_dir": plan.working_dir,
-                    "args": full,
+                    "args": redacted,
                 })
             );
         } else {
             println!("Java: {} ({})", java.path.display(), java.raw_version);
+            println!("Account: {} (verified)", account.username);
             println!("Working Dir: {}", plan.working_dir.display());
-            println!("Command: {} {}", java.path.display(), full.join(" "));
+            println!("Command: {} {}", java.path.display(), redacted.join(" "));
         }
         return Ok(());
     }
@@ -360,6 +386,7 @@ fn handle_list_local(ctx: &AppContext) -> Result<()> {
                     "id": inst.id,
                     "name": inst.name,
                     "aliases": inst.aliases,
+                    "state": inst.state,
                     "selected": selected == Some(inst.name.as_str()),
                     "minecraft_version": inst.minecraft_version,
                     "loader": inst.loader,
@@ -379,14 +406,23 @@ fn handle_list_local(ctx: &AppContext) -> Result<()> {
     }
 
     if ordered.is_empty() {
-        println!("No instances installed yet.");
-        eprintln!("Hint: Run `wml i latest --select` to install the latest release.");
+        println!(
+            "{}",
+            crate::i18n::tr("No instances installed yet.", "尚未安装任何实例。")
+        );
+        eprintln!(
+            "{}",
+            crate::i18n::tr(
+                "Hint: Run `wml i latest --select` to install the latest release.",
+                "提示: 运行 `wml i latest --select` 安装最新正式版。"
+            )
+        );
         return Ok(());
     }
 
     println!(
-        "{:<2} {:<4} {:<20} {:<16} {:<10} {:<22} DIRECTORY",
-        "", "ID", "NAME", "ALIASES", "MINECRAFT", "LOADER"
+        "{:<2} {:<4} {:<20} {:<14} {:<10} {:<10} {:<20} DIRECTORY",
+        "", "ID", "NAME", "ALIASES", "STATUS", "MINECRAFT", "LOADER"
     );
     for inst in ordered {
         let marker = if selected == Some(inst.name.as_str()) {
@@ -399,19 +435,37 @@ fn handle_list_local(ctx: &AppContext) -> Result<()> {
         } else {
             inst.aliases.join(",")
         };
+        let state_str = format_install_state(inst.state);
         let loader_str = format_loader(inst.loader, inst.loader_version.as_deref());
         println!(
-            "{:<2} {:<4} {:<20} {:<16} {:<10} {:<22} {}",
+            "{:<2} {:<4} {:<20} {:<14} {:<10} {:<10} {:<20} {}",
             marker,
             inst.id,
             inst.name,
             alias_str,
+            state_str,
             inst.minecraft_version,
             loader_str,
             inst.instance_dir(&ctx.paths).display()
         );
     }
     Ok(())
+}
+
+fn format_install_state(state: InstallState) -> &'static str {
+    if crate::i18n::is_zh() {
+        match state {
+            InstallState::Ready => "就绪",
+            InstallState::Installing => "未完成",
+            InstallState::Failed => "失败",
+        }
+    } else {
+        match state {
+            InstallState::Ready => "ready",
+            InstallState::Installing => "installing",
+            InstallState::Failed => "failed",
+        }
+    }
 }
 
 async fn handle_remote_versions(
@@ -702,6 +756,7 @@ fn handle_info(name: Option<&str>, ctx: &AppContext) -> Result<()> {
     } else {
         println!("ID          : {}", inst.id);
         println!("Name        : {}", inst.name);
+        println!("State       : {}", format_install_state(inst.state));
         println!(
             "Aliases     : {}",
             if inst.aliases.is_empty() {
@@ -762,8 +817,127 @@ fn handle_remove(query: &str, yes: bool, ctx: &mut AppContext) -> Result<()> {
     Ok(())
 }
 
-fn handle_account(action: AccountCommands, ctx: &mut AppContext) -> Result<()> {
+async fn handle_account(action: AccountCommands, ctx: &mut AppContext) -> Result<()> {
+    let zh = crate::i18n::is_zh();
     match action {
+        AccountCommands::Login => {
+            let client_id = resolve_client_id(ctx.config.msa_client_id.as_deref())?;
+            let account = login_microsoft_device_code(&client_id).await?;
+            ctx.config.upsert_account(account.clone());
+            ctx.config.save(&ctx.paths.config_file())?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    json!({
+                        "username": account.username,
+                        "uuid": account.uuid,
+                        "ownership_verified": account.ownership_verified,
+                        "expires_at": account.expires_at,
+                    })
+                );
+            } else if zh {
+                println!(
+                    "登录并校验正版所有权成功: {} (UUID: {})",
+                    account.username, account.uuid
+                );
+            } else {
+                println!(
+                    "Signed in and verified game ownership: {} (UUID: {})",
+                    account.username, account.uuid
+                );
+            }
+            Ok(())
+        }
+        AccountCommands::Refresh => {
+            let active = ctx.config.active_account()?.clone();
+            let client_id = resolve_client_id(ctx.config.msa_client_id.as_deref())?;
+            let refreshed = refresh_microsoft_account(&client_id, &active.refresh_token).await?;
+            ctx.config.upsert_account(refreshed.clone());
+            ctx.config.save(&ctx.paths.config_file())?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    json!({
+                        "username": refreshed.username,
+                        "uuid": refreshed.uuid,
+                        "ownership_verified": refreshed.ownership_verified,
+                        "expires_at": refreshed.expires_at,
+                    })
+                );
+            } else if zh {
+                println!(
+                    "已刷新令牌并重新校验游戏所有权: {} (有效期至 {})",
+                    refreshed.username,
+                    refreshed.expires_at.to_rfc3339()
+                );
+            } else {
+                println!(
+                    "Refreshed session and re-verified ownership: {} (expires {})",
+                    refreshed.username,
+                    refreshed.expires_at.to_rfc3339()
+                );
+            }
+            Ok(())
+        }
+        AccountCommands::Status => match ctx.config.active_account() {
+            Ok(acc) => {
+                let valid = acc.is_token_valid();
+                if ctx.json {
+                    println!(
+                        "{}",
+                        json!({
+                            "authenticated": true,
+                            "username": acc.username,
+                            "uuid": acc.uuid,
+                            "ownership_verified": acc.ownership_verified,
+                            "token_valid": valid,
+                            "expires_at": acc.expires_at,
+                        })
+                    );
+                } else if zh {
+                    println!("当前账号   : {}", acc.username);
+                    println!("UUID       : {}", acc.uuid);
+                    println!(
+                        "正版所有权 : {}",
+                        if acc.ownership_verified { "已校验" } else { "未校验" }
+                    );
+                    println!(
+                        "令牌状态   : {}",
+                        if valid { "有效" } else { "已过期（启动时将自动刷新）" }
+                    );
+                } else {
+                    println!("Account    : {}", acc.username);
+                    println!("UUID       : {}", acc.uuid);
+                    println!(
+                        "Ownership  : {}",
+                        if acc.ownership_verified { "verified" } else { "unverified" }
+                    );
+                    println!(
+                        "Session    : {}",
+                        if valid { "valid" } else { "expired (will refresh on launch)" }
+                    );
+                }
+                Ok(())
+            }
+            Err(_) => {
+                if ctx.json {
+                    println!(
+                        "{}",
+                        json!({
+                            "authenticated": false,
+                            "ownership_verified": false,
+                        })
+                    );
+                } else if zh {
+                    println!("尚未登录任何已认证账号。");
+                    eprintln!("提示: 请运行 `wml cfg set msa_client_id <CLIENT_ID>` 并执行 `wml acc login`。");
+                } else {
+                    println!("Not signed in.");
+                    eprintln!("Hint: Run `wml cfg set msa_client_id <CLIENT_ID>` and `wml acc login`.");
+                }
+                Ok(())
+            }
+        },
         AccountCommands::List => {
             let active = ctx.config.selected_account.as_deref();
             if ctx.json {
@@ -774,8 +948,10 @@ fn handle_account(action: AccountCommands, ctx: &mut AppContext) -> Result<()> {
                     .map(|a| {
                         json!({
                             "username": a.username,
-                            "type": a.account_type,
                             "uuid": a.uuid,
+                            "ownership_verified": a.ownership_verified,
+                            "token_valid": a.is_token_valid(),
+                            "expires_at": a.expires_at,
                             "selected": active == Some(a.username.as_str()),
                         })
                     })
@@ -785,30 +961,36 @@ fn handle_account(action: AccountCommands, ctx: &mut AppContext) -> Result<()> {
                     serde_json::to_string_pretty(&items)
                         .map_err(|e| WmlError::json("serializing accounts", e))?
                 );
+            } else if ctx.config.accounts.is_empty() {
+                println!(
+                    "{}",
+                    crate::i18n::tr(
+                        "No authenticated accounts saved.",
+                        "尚未保存任何已认证账号。"
+                    )
+                );
+                eprintln!(
+                    "{}",
+                    crate::i18n::tr(
+                        "Hint: Run `wml acc login` to sign in and verify game ownership.",
+                        "提示: 运行 `wml acc login` 完成正版登录与所有权校验。"
+                    )
+                );
             } else {
-                println!("{:<2} {:<18} {:<10} UUID", "", "USERNAME", "TYPE");
+                println!("{:<2} {:<18} {:<10} UUID", "", "USERNAME", "STATUS");
                 for a in &ctx.config.accounts {
                     let mark = if active == Some(a.username.as_str()) {
                         "*"
                     } else {
                         ""
                     };
-                    println!("{:<2} {:<18} {:<10} {}", mark, a.username, a.account_type, a.uuid);
+                    let status = if a.is_token_valid() {
+                        crate::i18n::tr("verified", "已认证")
+                    } else {
+                        crate::i18n::tr("expired", "需刷新")
+                    };
+                    println!("{:<2} {:<18} {:<10} {}", mark, a.username, status, a.uuid);
                 }
-            }
-            Ok(())
-        }
-        AccountCommands::AddOffline { username } => {
-            let acc = ctx.config.add_or_select_offline(&username)?;
-            ctx.config.save(&ctx.paths.config_file())?;
-            if ctx.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&acc)
-                        .map_err(|e| WmlError::json("serializing account", e))?
-                );
-            } else {
-                println!("Active offline account: {} (UUID: {})", acc.username, acc.uuid);
             }
             Ok(())
         }
@@ -817,6 +999,8 @@ fn handle_account(action: AccountCommands, ctx: &mut AppContext) -> Result<()> {
             ctx.config.save(&ctx.paths.config_file())?;
             if ctx.json {
                 println!("{}", json!({ "selected_account": username }));
+            } else if zh {
+                println!("已切换当前账号: {username}");
             } else {
                 println!("Selected account: {username}");
             }
@@ -828,9 +1012,6 @@ fn handle_account(action: AccountCommands, ctx: &mut AppContext) -> Result<()> {
             if ctx.config.accounts.len() == before {
                 return Err(WmlError::Account(format!("Account '{username}' not found")));
             }
-            if ctx.config.accounts.is_empty() {
-                ctx.config.accounts.push(Account::offline("Player"));
-            }
             if ctx.config.selected_account.as_deref() == Some(username.as_str()) {
                 ctx.config.selected_account =
                     ctx.config.accounts.first().map(|a| a.username.clone());
@@ -838,13 +1019,11 @@ fn handle_account(action: AccountCommands, ctx: &mut AppContext) -> Result<()> {
             ctx.config.save(&ctx.paths.config_file())?;
             if ctx.json {
                 println!("{}", json!({ "removed": username }));
+            } else if zh {
+                println!("已移除账号 '{username}'。");
             } else {
                 println!("Removed account '{username}'.");
             }
-            Ok(())
-        }
-        AccountCommands::Microsoft => {
-            let _ = begin_microsoft_login(ctx.config.msa_client_id.as_deref())?;
             Ok(())
         }
     }

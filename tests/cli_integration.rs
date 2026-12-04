@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::process::Command;
 
+use chrono::{Duration, Utc};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -9,10 +10,31 @@ fn wml_bin() -> &'static str {
     env!("CARGO_BIN_EXE_wml")
 }
 
+fn seed_verified_account_config(dir: &std::path::Path, username: &str) {
+    let expires = (Utc::now() + Duration::hours(12)).to_rfc3339();
+    let cfg = serde_json::json!({
+        "accounts": [{
+            "username": username,
+            "uuid": "069a79f444e94726a5befca90e38aaf5",
+            "access_token": "eyJhbGciOiJSUzI1NiJ9.supersecret.jwt",
+            "refresh_token": "M.R3_BAY.refresh",
+            "expires_at": expires,
+            "ownership_verified": true,
+            "xuid": "2535412345678901"
+        }],
+        "selected_account": username
+    });
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&cfg).expect("json"),
+    )
+    .expect("write config.json");
+}
+
 #[test]
 fn cli_help_and_version_work() {
     let out = Command::new(wml_bin())
-        .arg("--help")
+        .args(["--lang", "en", "--help"])
         .output()
         .expect("run --help");
     assert!(out.status.success());
@@ -20,6 +42,7 @@ fn cli_help_and_version_work() {
     assert!(stdout.contains("launch (r,run,start)"));
     assert!(stdout.contains("install (i,add)"));
     assert!(!stdout.contains("[aliases:"));
+    assert!(!stdout.contains("add-offline"));
 
     let ver = Command::new(wml_bin())
         .arg("--version")
@@ -35,7 +58,7 @@ fn bare_wml_first_run_shows_help_and_bad_command_hints_subcommand_help() {
 
     // First-run bare `wml` with no default instance shows clean help
     let out = Command::new(wml_bin())
-        .arg("--dir")
+        .args(["--lang", "en", "--dir"])
         .arg(tmp.path())
         .output()
         .expect("run bare wml");
@@ -62,7 +85,7 @@ fn bare_wml_first_run_shows_help_and_bad_command_hints_subcommand_help() {
         .expect("run --lang zh --help");
     assert!(zh_help.status.success());
     let zh_stdout = String::from_utf8_lossy(&zh_help.stdout);
-    assert!(zh_stdout.contains("跨平台命令行 Minecraft 启动器"));
+    assert!(zh_stdout.contains("跨平台命令行游戏启动器"));
     assert!(zh_stdout.contains("命令:"));
     assert!(zh_stdout.contains("launch (r,run,start)"));
 
@@ -79,7 +102,7 @@ fn bare_wml_first_run_shows_help_and_bad_command_hints_subcommand_help() {
 }
 
 #[test]
-fn config_account_list_and_logs_export_end_to_end() {
+fn config_account_status_list_and_logs_export_end_to_end() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path();
 
@@ -113,26 +136,18 @@ fn config_account_list_and_logs_export_end_to_end() {
     assert!(get_out.status.success());
     assert_eq!(String::from_utf8_lossy(&get_out.stdout).trim(), "4096");
 
-    // 3. account add-offline & list --json
-    let acc_out = Command::new(wml_bin())
+    // 3. account status shows unauthenticated by default (no offline fallback)
+    let st_out = Command::new(wml_bin())
         .args(["--dir"])
         .arg(dir)
-        .args(["acc", "add-offline", "Notch"])
+        .args(["--json", "acc", "status"])
         .output()
-        .expect("acc add");
-    assert!(acc_out.status.success());
-    assert!(String::from_utf8_lossy(&acc_out.stdout).contains("b50ad385829d3141a2167e7d7539ba7f"));
-
-    let acc_ls = Command::new(wml_bin())
-        .args(["--dir"])
-        .arg(dir)
-        .args(["--json", "acc", "ls"])
-        .output()
-        .expect("acc ls");
-    assert!(acc_ls.status.success());
-    let accounts: serde_json::Value =
-        serde_json::from_slice(&acc_ls.stdout).expect("accounts json");
-    assert!(accounts.as_array().expect("array").len() >= 2);
+        .expect("acc status");
+    assert!(st_out.status.success());
+    let status: serde_json::Value =
+        serde_json::from_slice(&st_out.stdout).expect("status json");
+    assert_eq!(status["authenticated"], false);
+    assert_eq!(status["ownership_verified"], false);
 
     // 4. list empty instances --json
     let ls_out = Command::new(wml_bin())
@@ -208,7 +223,7 @@ fn modpack_inspect_detects_modrinth_and_curseforge_archives() {
 }
 
 #[test]
-fn dry_run_launch_works_with_bare_wml_and_named_instance() {
+fn launch_enforces_verified_auth_and_supports_ids_aliases_and_crash_bundles() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path();
 
@@ -222,7 +237,7 @@ fn dry_run_launch_works_with_bare_wml_and_named_instance() {
             "mainClass": "net.minecraft.client.main.Main",
             "arguments": {
                 "jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"],
-                "game": ["--username", "${auth_player_name}", "--version", "${version_name}", "--gameDir", "${game_directory}"]
+                "game": ["--username", "${auth_player_name}", "--accessToken", "${auth_access_token}", "--userType", "${user_type}", "--version", "${version_name}", "--gameDir", "${game_directory}"]
             },
             "javaVersion": { "component": "java-runtime-delta", "majorVersion": 21 },
             "libraries": []
@@ -246,6 +261,23 @@ fn dry_run_launch_works_with_bare_wml_and_named_instance() {
         }"#,
     )
     .expect("write instances.json");
+
+    // Without a verified official account, launch MUST be rejected!
+    let unauth = Command::new(wml_bin())
+        .args(["--lang", "en", "--dir"])
+        .arg(dir)
+        .args(["1", "--dry-run"])
+        .output()
+        .expect("unauth launch");
+    assert!(!unauth.status.success());
+    let unauth_err = String::from_utf8_lossy(&unauth.stderr);
+    assert!(
+        unauth_err.contains("Authentication required"),
+        "unexpected stderr: {unauth_err}"
+    );
+
+    // Seed a verified official account for testing launch plan, IDs, aliases, and crash bundling
+    seed_verified_account_config(dir, "VerifiedPlayer");
 
     // Select by numeric ID (auto-backfilled ID 1)
     let sel = Command::new(wml_bin())
@@ -290,7 +322,7 @@ fn dry_run_launch_works_with_bare_wml_and_named_instance() {
         .expect("bad cmd alias");
     assert!(!bad_cmd.status.success());
 
-    // Bare `wml --dry-run --json` launches selected instance!
+    // Bare `wml --dry-run --json` launches selected instance with redacted token!
     let bare = Command::new(wml_bin())
         .args(["--dir"])
         .arg(dir)
@@ -304,9 +336,13 @@ fn dry_run_launch_works_with_bare_wml_and_named_instance() {
     );
     let plan: serde_json::Value = serde_json::from_slice(&bare.stdout).expect("json");
     assert_eq!(plan["instance"], "test-inst");
+    assert_eq!(plan["account"], "VerifiedPlayer");
+    assert_eq!(plan["ownership_verified"], true);
     let args = plan["args"].as_array().expect("args array");
     assert!(args.iter().any(|a| a == "net.minecraft.client.main.Main"));
-    assert!(args.iter().any(|a| a == "Player"));
+    assert!(args.iter().any(|a| a == "msa"));
+    assert!(args.iter().any(|a| a == "[REDACTED]"));
+    assert!(!args.iter().any(|a| a == "eyJhbGciOiJSUzI1NiJ9.supersecret.jwt"));
 
     // Launch by numeric ID: `wml 1 --dry-run`
     let by_id = Command::new(wml_bin())
@@ -319,16 +355,17 @@ fn dry_run_launch_works_with_bare_wml_and_named_instance() {
     let by_id_json: serde_json::Value = serde_json::from_slice(&by_id.stdout).expect("json");
     assert_eq!(by_id_json["instance"], "test-inst");
 
-    // Launch by alias: `wml surv --dry-run -u Alex`
+    // Launch by alias: `wml surv --dry-run`
     let by_alias = Command::new(wml_bin())
         .args(["--dir"])
         .arg(dir)
-        .args(["surv", "--dry-run", "-u", "Alex"])
+        .args(["surv", "--dry-run"])
         .output()
         .expect("launch by alias");
     assert!(by_alias.status.success());
     let stdout = String::from_utf8_lossy(&by_alias.stdout);
-    assert!(stdout.contains("--username Alex"));
+    assert!(stdout.contains("VerifiedPlayer"));
+    assert!(!stdout.contains("supersecret.jwt"));
 
     // `wml ls` displays ID and ALIASES
     let ls_out = Command::new(wml_bin())
@@ -407,3 +444,73 @@ fn dry_run_launch_works_with_bare_wml_and_named_instance() {
     assert!(!bundles.is_empty(), "expected automatic error zip bundle");
 }
 
+#[test]
+fn incomplete_instance_is_listed_blocked_from_launch_and_cleanly_removable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    // Simulate a pre-registered instance whose install was interrupted mid-way (`state: "installing"`).
+    let partial_dir = dir.join("versions").join("broken-pack");
+    fs::create_dir_all(&partial_dir).expect("mkdir");
+    fs::write(partial_dir.join("1.21.4.jar.part"), b"partial").expect("write partial");
+    fs::write(
+        dir.join("instances.json"),
+        r#"{
+            "next_id": 2,
+            "instances": {
+                "broken-pack": {
+                    "id": 1,
+                    "name": "broken-pack",
+                    "aliases": ["bp"],
+                    "state": "installing",
+                    "minecraft_version": "1.21.4",
+                    "loader": "neoforge",
+                    "version_id": "1.21.4",
+                    "isolated": true,
+                    "created_at": "2026-12-03T00:00:00Z"
+                }
+            }
+        }"#,
+    )
+    .expect("write instances.json");
+
+    // 1. `wml ls --json` clearly shows it with state = "installing"
+    let ls_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["--json", "ls"])
+        .output()
+        .expect("ls");
+    assert!(ls_out.status.success());
+    let items: serde_json::Value = serde_json::from_slice(&ls_out.stdout).expect("json");
+    assert_eq!(items[0]["name"], "broken-pack");
+    assert_eq!(items[0]["state"], "installing");
+
+    // 2. Launching it by ID or alias is rejected with actionable guidance
+    let launch_out = Command::new(wml_bin())
+        .args(["--lang", "en", "--dir"])
+        .arg(dir)
+        .arg("1")
+        .output()
+        .expect("launch incomplete");
+    assert!(!launch_out.status.success());
+    let stderr = String::from_utf8_lossy(&launch_out.stderr);
+    assert!(
+        stderr.contains("incomplete") && stderr.contains("wml rm 1"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // 3. `wml rm 1 -y` removes both the registry entry and the partial directory on disk!
+    let rm_out = Command::new(wml_bin())
+        .args(["--dir"])
+        .arg(dir)
+        .args(["rm", "1", "-y"])
+        .output()
+        .expect("rm incomplete");
+    assert!(
+        rm_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    assert!(!partial_dir.exists(), "partial directory should be deleted");
+}

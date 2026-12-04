@@ -41,6 +41,25 @@ impl fmt::Display for LoaderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallState {
+    #[default]
+    Ready,
+    Installing,
+    Failed,
+}
+
+impl fmt::Display for InstallState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready => write!(f, "ready"),
+            Self::Installing => write!(f, "installing"),
+            Self::Failed => write!(f, "failed"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     /// Stable auto-assigned numeric ID (1, 2, 3, ...) allowing quick launch via `wml <id>`.
@@ -50,6 +69,9 @@ pub struct Instance {
     /// Optional short aliases allowing quick launch via `wml <alias>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Installation lifecycle state (pre-registered as `installing` before creating files).
+    #[serde(default)]
+    pub state: InstallState,
     pub minecraft_version: String,
     pub loader: LoaderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]

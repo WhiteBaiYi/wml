@@ -37,9 +37,19 @@ pub struct BuildLaunchOptions<'a> {
     pub memory_override_mb: Option<u32>,
 }
 
-/// Builds the full cross-platform JVM + MainClass + Game arguments for any Minecraft version
+/// Builds the full cross-platform JVM + MainClass + Game arguments for any version
 /// (from pre-1.6 Alpha/Beta and 1.7.10/1.12.2 up to latest 1.21+/NeoForge/Fabric/Forge).
+///
+/// Enforces verified authentication and game ownership before producing any launch plan.
 pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
+    if !opts.account.ownership_verified
+        || opts.account.access_token.trim().is_empty()
+        || opts.account.access_token == "0"
+        || opts.account.uuid.trim().is_empty()
+    {
+        return Err(WmlError::AuthenticationRequired);
+    }
+
     let main_class = opts
         .version
         .main_class
@@ -131,7 +141,10 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
     );
     vars.insert("classpath_separator", cp_sep.to_string());
     vars.insert("clientid", "0".to_string());
-    vars.insert("auth_xuid", "0".to_string());
+    vars.insert(
+        "auth_xuid",
+        opts.account.xuid.clone().unwrap_or_else(|| "0".to_string()),
+    );
     if let Some(w) = opts.config.window_width {
         vars.insert("resolution_width", w.to_string());
     }
@@ -248,19 +261,32 @@ fn substitute_placeholders(template: &str, vars: &HashMap<&str, String>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::minecraft::LoaderKind;
+    use crate::minecraft::{InstallState, LoaderKind};
     use chrono::Utc;
+
+    fn verified_test_account(name: &str) -> Account {
+        Account {
+            username: name.into(),
+            uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+            access_token: "eyJhbGciOiJSUzI1NiJ9.verified.token".into(),
+            refresh_token: "M.R3_BAY.refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(12),
+            ownership_verified: true,
+            xuid: Some("2535412345678901".into()),
+        }
+    }
 
     #[test]
     fn builds_legacy_pre_1_13_launch_plan() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let paths = StoragePaths::resolve(Some(tmp.path())).expect("paths");
         let cfg = Config::default();
-        let acc = Account::offline("Steve");
+        let acc = verified_test_account("Steve");
         let inst = Instance {
             id: 1,
             name: "legacy-1.7.10".into(),
             aliases: Vec::new(),
+            state: InstallState::Ready,
             minecraft_version: "1.7.10".into(),
             loader: LoaderKind::Vanilla,
             loader_version: None,
@@ -297,7 +323,7 @@ mod tests {
         assert!(plan.jvm_args.contains(&"-Xmx1024m".to_string()));
         assert!(plan.jvm_args.contains(&"-cp".to_string()));
         assert!(plan.game_args.contains(&"Steve".to_string()));
-        assert!(plan.game_args.contains(&"{}".to_string()));
+        assert!(plan.game_args.contains(&"msa".to_string()));
         assert!(!plan.game_args.iter().any(|a| a.contains("${")));
     }
 
@@ -306,11 +332,12 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let paths = StoragePaths::resolve(Some(tmp.path())).expect("paths");
         let cfg = Config::default();
-        let acc = Account::offline("Alex");
+        let acc = verified_test_account("Alex");
         let inst = Instance {
             id: 2,
             name: "nf-1.21.4".into(),
             aliases: vec!["nf".into()],
+            state: InstallState::Ready,
             minecraft_version: "1.21.4".into(),
             loader: LoaderKind::NeoForge,
             loader_version: Some("21.4.120".into()),
@@ -357,5 +384,19 @@ mod tests {
         assert_eq!(plan.main_class, "cpw.mods.bootstraplauncher.BootstrapLauncher");
         assert!(!plan.jvm_args.iter().any(|a| a.contains("${")));
         assert!(!plan.game_args.iter().any(|a| a.contains("${")));
+
+        // Unverified account must always be rejected
+        let mut unverified = acc;
+        unverified.ownership_verified = false;
+        let err = build_launch_plan(&BuildLaunchOptions {
+            instance: &inst,
+            version: &ver,
+            paths: &paths,
+            config: &cfg,
+            account: &unverified,
+            isolate_override: None,
+            memory_override_mb: None,
+        });
+        assert!(matches!(err, Err(WmlError::AuthenticationRequired)));
     }
 }

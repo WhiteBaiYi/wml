@@ -41,7 +41,7 @@ pub enum WmlError {
     #[error("Unsafe archive entry path rejected: '{entry}'")]
     UnsafeArchivePath { entry: String },
 
-    #[error("Minecraft version '{version}' was not found in the manifest")]
+    #[error("Version '{version}' was not found in the manifest")]
     VersionNotFound { version: String },
 
     #[error("Instance '{name}' does not exist")]
@@ -68,10 +68,16 @@ pub enum WmlError {
     #[error("Invalid Java runtime at '{path}': {reason}")]
     InvalidJava { path: PathBuf, reason: String },
 
-    #[error("Failed to launch Minecraft: {0}")]
+    #[error("Authentication required: sign in with a verified account that owns the game")]
+    AuthenticationRequired,
+
+    #[error("Game ownership verification failed: {reason}")]
+    OwnershipNotVerified { reason: String },
+
+    #[error("Failed to launch game: {0}")]
     Launch(String),
 
-    #[error("Minecraft exited abnormally with code {code}")]
+    #[error("Game exited abnormally with code {code}")]
     GameCrashed {
         code: i32,
         bundle_path: Option<PathBuf>,
@@ -107,9 +113,9 @@ impl WmlError {
         let zh = crate::i18n::is_zh();
         match self {
             Self::VersionNotFound { .. } => Some(if zh {
-                "运行 `wml ver --type all` 查看全部可用的 Minecraft 版本。".into()
+                "运行 `wml ver --type all` 查看全部可用版本。".into()
             } else {
-                "Run `wml versions --type all` to list available Minecraft versions.".into()
+                "Run `wml versions --type all` to list available versions.".into()
             }),
             Self::InstanceNotFound { name } => {
                 if let Some(cmd) = crate::cli::suggest_similar_command(name) {
@@ -141,6 +147,16 @@ impl WmlError {
             } else {
                 "Install a compatible JDK (e.g. Temurin/OpenJDK 8, 17, or 21), set JAVA_HOME, or pass `--java <path>`.".into()
             }),
+            Self::AuthenticationRequired => Some(if zh {
+                "启动游戏前必须完成正版账号认证与所有权校验。请先配置 `wml cfg set msa_client_id <CLIENT_ID>` 并运行 `wml acc login` 登录。".into()
+            } else {
+                "Verified authentication and game ownership are required before launching. Configure `wml cfg set msa_client_id <CLIENT_ID>` and run `wml acc login`.".into()
+            }),
+            Self::OwnershipNotVerified { .. } => Some(if zh {
+                "请确认当前登录的 Microsoft 账号已购买 Java 版游戏并已创建游戏档案，然后重新运行 `wml acc login`。".into()
+            } else {
+                "Ensure the signed-in Microsoft account owns Java Edition and has created a player profile, then run `wml acc login` again.".into()
+            }),
             Self::Network { .. } | Self::HttpStatus { .. } => Some(if zh {
                 "请检查网络连接，或切换国内镜像源：`--mirror bmclapi` 或 `wml cfg set download_source bmclapi`。".into()
             } else {
@@ -160,9 +176,9 @@ impl WmlError {
                     })
                 } else {
                     Some(if zh {
-                        "请附加 `--with-log` 重新启动以查看 Minecraft 实时控制台输出。".into()
+                        "请附加 `--with-log` 重新启动以查看游戏实时控制台输出。".into()
                     } else {
-                        "Re-run with `--with-log` to inspect Minecraft console output.".into()
+                        "Re-run with `--with-log` to inspect live console output.".into()
                     })
                 }
             }

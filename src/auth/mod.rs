@@ -1,94 +1,535 @@
-use std::fmt;
+use std::env;
+use std::time::Duration;
 
-use md5::{Digest, Md5};
+use chrono::{DateTime, Utc};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::{debug, info};
 
 use crate::error::{Result, WmlError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AccountType {
-    Offline,
-    Microsoft,
-}
+const DEVICE_CODE_URL: &str =
+    "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
+const OAUTH_TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
+const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
+const MC_LOGIN_XBOX_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
+const MC_ENTITLEMENTS_URL: &str = "https://api.minecraftservices.com/entitlements/mcstore";
+const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
+const OAUTH_SCOPE: &str = "XboxLive.signin offline_access";
 
-impl fmt::Display for AccountType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Offline => write!(f, "offline"),
-            Self::Microsoft => write!(f, "microsoft"),
-        }
-    }
-}
-
+/// Authenticated player account verified via Microsoft OAuth2, Xbox Live, XSTS,
+/// Minecraft Services entitlements, and official profile lookup.
+///
+/// Offline or unauthenticated accounts are intentionally unsupported in compliance with
+/// Mojang's EULA and AppID review requirements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
-    pub account_type: AccountType,
     pub username: String,
-    /// Undashed 32-char lowercase hex UUID used by Minecraft (`--uuid`).
+    /// Undashed 32-char lowercase hex official profile UUID (`--uuid`).
     pub uuid: String,
-    /// Access token (`0` for offline accounts; Minecraft JWT for Microsoft accounts).
-    #[serde(default = "default_offline_token")]
+    /// Official Minecraft Services access JWT (`--accessToken`).
     pub access_token: String,
-    /// Optional OAuth2 refresh token for future Microsoft account support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refresh_token: Option<String>,
-}
-
-fn default_offline_token() -> String {
-    "0".to_string()
+    /// Microsoft OAuth2 refresh token for silent re-authentication.
+    pub refresh_token: String,
+    /// UTC timestamp when `access_token` expires.
+    pub expires_at: DateTime<Utc>,
+    /// True only after `/entitlements/mcstore` AND `/minecraft/profile` succeeded.
+    pub ownership_verified: bool,
+    /// Optional Xbox user hash / XUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xuid: Option<String>,
 }
 
 impl Account {
-    /// Creates an offline account with the standard Minecraft UUIDv3 (`OfflinePlayer:<username>`).
-    pub fn offline(username: impl Into<String>) -> Self {
-        let username = username.into();
-        let uuid = offline_uuid(&username);
-        Self {
-            account_type: AccountType::Offline,
-            username,
-            uuid,
-            access_token: default_offline_token(),
-            refresh_token: None,
-        }
+    /// Returns true only when this account holds a verified, non-expired official session token.
+    pub fn is_token_valid(&self) -> bool {
+        let token = self.access_token.trim();
+        self.ownership_verified
+            && !token.is_empty()
+            && token != "0"
+            && !self.uuid.trim().is_empty()
+            && self.expires_at > Utc::now() + chrono::Duration::seconds(60)
     }
 
     pub fn user_type_arg(&self) -> &'static str {
-        match self.account_type {
-            AccountType::Offline => "legacy",
-            AccountType::Microsoft => "msa",
+        "msa"
+    }
+}
+
+/// Resolves the Azure Application (Client) ID from config, environment, or compile-time env.
+pub fn resolve_client_id(config_client_id: Option<&str>) -> Result<String> {
+    if let Some(id) = config_client_id {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Ok(env_id) = env::var("WML_MSA_CLIENT_ID") {
+        let trimmed = env_id.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Some(compiled) = option_env!("WML_MSA_CLIENT_ID") {
+        let trimmed = compiled.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(WmlError::Account(if crate::i18n::is_zh() {
+        "尚未配置 Microsoft 应用 Client ID。请运行 `wml cfg set msa_client_id <CLIENT_ID>` 或设置环境变量 `WML_MSA_CLIENT_ID`。"
+            .into()
+    } else {
+        "Microsoft OAuth Client ID is not configured. Run `wml cfg set msa_client_id <CLIENT_ID>` or set `WML_MSA_CLIENT_ID`."
+            .into()
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceCodeResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_in: u64,
+    #[serde(default = "default_interval")]
+    interval: u64,
+}
+
+fn default_interval() -> u64 {
+    5
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthTokenResponse {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct XboxAuthResponse {
+    token: String,
+    display_claims: XboxDisplayClaims,
+}
+
+#[derive(Debug, Deserialize)]
+struct XboxDisplayClaims {
+    xui: Vec<XboxXuiClaim>,
+}
+
+#[derive(Debug, Deserialize)]
+struct XboxXuiClaim {
+    uhs: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct XstsErrorResponse {
+    #[serde(default)]
+    x_err: u64,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct McLoginResponse {
+    access_token: String,
+    expires_in: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct EntitlementsResponse {
+    #[serde(default)]
+    items: Vec<EntitlementItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EntitlementItem {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct McProfileResponse {
+    id: String,
+    name: String,
+}
+
+fn build_auth_client() -> Result<Client> {
+    Client::builder()
+        .user_agent(format!("wml/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| WmlError::Network {
+            url: "auth-http-client".into(),
+            message: e.to_string(),
+        })
+}
+
+/// Interactive Microsoft OAuth2 Device Code login followed by Xbox Live, XSTS,
+/// Minecraft Services authentication, and mandatory Java Edition ownership verification.
+pub async fn login_microsoft_device_code(client_id: &str) -> Result<Account> {
+    let client = build_auth_client()?;
+    let zh = crate::i18n::is_zh();
+
+    let dc_resp = client
+        .post(DEVICE_CODE_URL)
+        .form(&[("client_id", client_id), ("scope", OAUTH_SCOPE)])
+        .send()
+        .await
+        .map_err(|e| WmlError::Network {
+            url: DEVICE_CODE_URL.into(),
+            message: e.to_string(),
+        })?;
+
+    if !dc_resp.status().is_success() {
+        let status = dc_resp.status().as_u16();
+        let body = dc_resp.text().await.unwrap_or_default();
+        return Err(WmlError::Account(format!(
+            "Microsoft device code request failed (HTTP {status}): {body}"
+        )));
+    }
+
+    let dc: DeviceCodeResponse = dc_resp
+        .json()
+        .await
+        .map_err(|e| WmlError::Account(format!("Failed to parse device code response: {e}")))?;
+
+    if zh {
+        eprintln!("\n请使用浏览器打开以下地址并输入一次性验证码完成 Microsoft 登录：");
+        eprintln!("  验证网址 : {}", dc.verification_uri);
+        eprintln!("  验证码   : {}", dc.user_code);
+        eprintln!("正在等待浏览器授权完成...\n");
+    } else {
+        eprintln!("\nOpen the following URL in your browser and enter the code to sign in:");
+        eprintln!("  URL  : {}", dc.verification_uri);
+        eprintln!("  Code : {}", dc.user_code);
+        eprintln!("Waiting for browser authorization...\n");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(dc.expires_in);
+    let mut poll_secs = dc.interval.max(3);
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(WmlError::Account(if zh {
+                "登录超时：设备验证码已过期，请重新运行 `wml acc login`。".into()
+            } else {
+                "Sign-in timed out: device code expired. Please run `wml acc login` again.".into()
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+
+        let tok_resp = client
+            .post(OAUTH_TOKEN_URL)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("client_id", client_id),
+                ("device_code", dc.device_code.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| WmlError::Network {
+                url: OAUTH_TOKEN_URL.into(),
+                message: e.to_string(),
+            })?;
+
+        let tok: OAuthTokenResponse = tok_resp
+            .json()
+            .await
+            .map_err(|e| WmlError::Account(format!("Failed to parse OAuth token response: {e}")))?;
+
+        if let (Some(ms_access), Some(ms_refresh)) = (tok.access_token, tok.refresh_token) {
+            return complete_auth_and_verify_ownership(&client, &ms_access, &ms_refresh).await;
+        }
+
+        match tok.error.as_deref() {
+            Some("authorization_pending") => continue,
+            Some("slow_down") => {
+                poll_secs = (poll_secs + 5).min(30);
+                continue;
+            }
+            Some("authorization_declined") => {
+                return Err(WmlError::Cancelled);
+            }
+            Some("expired_token") => {
+                return Err(WmlError::Account(if zh {
+                    "设备验证码已过期，请重新登录。".into()
+                } else {
+                    "Device code expired; please sign in again.".into()
+                }));
+            }
+            Some(err_code) => {
+                let desc = tok.error_description.unwrap_or_default();
+                return Err(WmlError::Account(format!(
+                    "Microsoft OAuth error ({err_code}): {desc}"
+                )));
+            }
+            None => {
+                return Err(WmlError::Account(
+                    "Microsoft OAuth returned an incomplete token response".into(),
+                ));
+            }
         }
     }
 }
 
-/// Computes the canonical Minecraft offline UUID (UUIDv3 over `"OfflinePlayer:<username>"`).
-pub fn offline_uuid(username: &str) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(format!("OfflinePlayer:{username}").as_bytes());
-    let mut bytes: [u8; 16] = hasher.finalize().into();
-    // Set RFC 4122 version 3 (MD5) and variant 1 bits.
-    bytes[6] = (bytes[6] & 0x0f) | 0x30;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut hex = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
+/// Refreshes an existing Microsoft account session and re-verifies game ownership & profile.
+pub async fn refresh_microsoft_account(client_id: &str, refresh_token: &str) -> Result<Account> {
+    if refresh_token.trim().is_empty() {
+        return Err(WmlError::AuthenticationRequired);
     }
-    hex
+    let client = build_auth_client()?;
+
+    let resp = client
+        .post(OAUTH_TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", refresh_token),
+            ("scope", OAUTH_SCOPE),
+        ])
+        .send()
+        .await
+        .map_err(|e| WmlError::Network {
+            url: OAUTH_TOKEN_URL.into(),
+            message: e.to_string(),
+        })?;
+
+    let tok: OAuthTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| WmlError::Account(format!("Failed to parse OAuth refresh response: {e}")))?;
+
+    let Some(ms_access) = tok.access_token else {
+        let code = tok.error.unwrap_or_else(|| "refresh_failed".into());
+        let desc = tok.error_description.unwrap_or_default();
+        return Err(WmlError::Account(format!(
+            "Microsoft token refresh failed ({code}): {desc}"
+        )));
+    };
+    let next_refresh = tok
+        .refresh_token
+        .unwrap_or_else(|| refresh_token.to_string());
+
+    complete_auth_and_verify_ownership(&client, &ms_access, &next_refresh).await
 }
 
-/// Placeholder helper documenting the Microsoft / Mojang official login flow.
-/// Once the project's Azure Client ID is approved via Mojang's Minecraft Services allowlist,
-/// this hook will perform Device Code / PKCE OAuth2 -> XBL -> XSTS -> Minecraft Services auth.
-pub fn begin_microsoft_login(client_id: Option<&str>) -> Result<Account> {
-    match client_id {
-        Some(id) if !id.trim().is_empty() => Err(WmlError::Account(format!(
-            "Microsoft official authentication with client_id '{id}' is pending Mojang Minecraft Services allowlist integration. Offline accounts are active by default."
-        ))),
-        _ => Err(WmlError::Account(
-            "Microsoft official authentication is not configured yet (no msa_client_id). Set `msa_client_id` after Mojang allowlist approval, or use offline accounts with `wml account add-offline <username>`."
-                .into(),
-        )),
+async fn complete_auth_and_verify_ownership(
+    client: &Client,
+    ms_access_token: &str,
+    ms_refresh_token: &str,
+) -> Result<Account> {
+    // 1. Xbox Live authentication
+    debug!("authenticating with Xbox Live");
+    let xbl_payload = json!({
+        "Properties": {
+            "AuthMethod": "RPS",
+            "SiteName": "user.auth.xboxlive.com",
+            "RpsTicket": format!("d={ms_access_token}")
+        },
+        "RelyingParty": "http://auth.xboxlive.com",
+        "TokenType": "JWT"
+    });
+    let xbl_resp = client
+        .post(XBL_AUTH_URL)
+        .header("Accept", "application/json")
+        .json(&xbl_payload)
+        .send()
+        .await
+        .map_err(|e| WmlError::Network {
+            url: XBL_AUTH_URL.into(),
+            message: e.to_string(),
+        })?;
+    if !xbl_resp.status().is_success() {
+        return Err(WmlError::HttpStatus {
+            url: XBL_AUTH_URL.into(),
+            status: xbl_resp.status().as_u16(),
+        });
+    }
+    let xbl: XboxAuthResponse = xbl_resp
+        .json()
+        .await
+        .map_err(|e| WmlError::Account(format!("Failed to parse Xbox Live response: {e}")))?;
+    let uhs = xbl
+        .display_claims
+        .xui
+        .first()
+        .map(|c| c.uhs.clone())
+        .ok_or_else(|| WmlError::Account("Xbox Live response missing user hash (uhs)".into()))?;
+
+    // 2. XSTS token authorization
+    debug!("authorizing XSTS token");
+    let xsts_payload = json!({
+        "Properties": {
+            "SandboxId": "RETAIL",
+            "UserTokens": [xbl.token]
+        },
+        "RelyingParty": "rp://api.minecraftservices.com/",
+        "TokenType": "JWT"
+    });
+    let xsts_resp = client
+        .post(XSTS_AUTH_URL)
+        .header("Accept", "application/json")
+        .json(&xsts_payload)
+        .send()
+        .await
+        .map_err(|e| WmlError::Network {
+            url: XSTS_AUTH_URL.into(),
+            message: e.to_string(),
+        })?;
+    if !xsts_resp.status().is_success() {
+        let status = xsts_resp.status().as_u16();
+        let body = xsts_resp.text().await.unwrap_or_default();
+        if let Ok(err_obj) = serde_json::from_str::<XstsErrorResponse>(&body) {
+            return Err(WmlError::Account(map_xsts_error(
+                err_obj.x_err,
+                &err_obj.message,
+            )));
+        }
+        return Err(WmlError::HttpStatus {
+            url: XSTS_AUTH_URL.into(),
+            status,
+        });
+    }
+    let xsts: XboxAuthResponse = xsts_resp
+        .json()
+        .await
+        .map_err(|e| WmlError::Account(format!("Failed to parse XSTS response: {e}")))?;
+
+    // 3. Exchange XSTS token for Minecraft Services JWT
+    debug!("exchanging XSTS token for Minecraft Services token");
+    let mc_login_resp = client
+        .post(MC_LOGIN_XBOX_URL)
+        .json(&json!({
+            "identityToken": format!("XBL3.0 x={uhs};{}", xsts.token)
+        }))
+        .send()
+        .await
+        .map_err(|e| WmlError::Network {
+            url: MC_LOGIN_XBOX_URL.into(),
+            message: e.to_string(),
+        })?;
+    if !mc_login_resp.status().is_success() {
+        return Err(WmlError::HttpStatus {
+            url: MC_LOGIN_XBOX_URL.into(),
+            status: mc_login_resp.status().as_u16(),
+        });
+    }
+    let mc_login: McLoginResponse = mc_login_resp.json().await.map_err(|e| {
+        WmlError::Account(format!("Failed to parse Minecraft Services token response: {e}"))
+    })?;
+
+    // 4. Mandatory game ownership check (`/entitlements/mcstore`)
+    debug!("verifying game entitlements");
+    let ent_resp = client
+        .get(MC_ENTITLEMENTS_URL)
+        .bearer_auth(&mc_login.access_token)
+        .send()
+        .await
+        .map_err(|e| WmlError::Network {
+            url: MC_ENTITLEMENTS_URL.into(),
+            message: e.to_string(),
+        })?;
+    if !ent_resp.status().is_success() {
+        return Err(WmlError::OwnershipNotVerified {
+            reason: format!("entitlement check returned HTTP {}", ent_resp.status().as_u16()),
+        });
+    }
+    let ent_body = ent_resp.text().await.unwrap_or_default();
+    if !verify_entitlements_payload(&ent_body)? {
+        return Err(WmlError::OwnershipNotVerified {
+            reason: "account does not hold a valid Java Edition license entitlement".into(),
+        });
+    }
+
+    // 5. Fetch & verify official player profile (`/minecraft/profile`)
+    debug!("verifying official player profile");
+    let prof_resp = client
+        .get(MC_PROFILE_URL)
+        .bearer_auth(&mc_login.access_token)
+        .send()
+        .await
+        .map_err(|e| WmlError::Network {
+            url: MC_PROFILE_URL.into(),
+            message: e.to_string(),
+        })?;
+    if !prof_resp.status().is_success() {
+        return Err(WmlError::OwnershipNotVerified {
+            reason: format!(
+                "player profile lookup failed with HTTP {} (account may not own Java Edition)",
+                prof_resp.status().as_u16()
+            ),
+        });
+    }
+    let profile: McProfileResponse = prof_resp
+        .json()
+        .await
+        .map_err(|e| WmlError::Account(format!("Failed to parse player profile: {e}")))?;
+
+    if profile.id.trim().is_empty() || profile.name.trim().is_empty() {
+        return Err(WmlError::OwnershipNotVerified {
+            reason: "received empty player profile id or username".into(),
+        });
+    }
+
+    let expires_at = Utc::now() + chrono::Duration::seconds(mc_login.expires_in.max(60));
+    info!(username = %profile.name, "verified official account and game ownership");
+
+    Ok(Account {
+        username: profile.name,
+        uuid: profile.id,
+        access_token: mc_login.access_token,
+        refresh_token: ms_refresh_token.to_string(),
+        expires_at,
+        ownership_verified: true,
+        xuid: Some(uhs),
+    })
+}
+
+/// Validates that the `/entitlements/mcstore` payload proves Java Edition ownership.
+pub fn verify_entitlements_payload(raw_json: &str) -> Result<bool> {
+    let parsed: EntitlementsResponse = serde_json::from_str(raw_json)
+        .map_err(|e| WmlError::json("parsing entitlements response", e))?;
+    Ok(parsed
+        .items
+        .iter()
+        .any(|item| item.name == "product_minecraft" || item.name == "game_minecraft"))
+}
+
+pub fn map_xsts_error(x_err: u64, fallback_msg: &str) -> String {
+    let zh = crate::i18n::is_zh();
+    match x_err {
+        2148916233 => if zh {
+            "该 Microsoft 账号尚未创建 Xbox 档案，请先登录 xbox.com 创建 Xbox 档案后再重试。".into()
+        } else {
+            "This Microsoft account does not have an Xbox profile yet. Create one at xbox.com first.".into()
+        },
+        2148916235 => if zh {
+            "当前地区不支持 Xbox Live 服务。".into()
+        } else {
+            "Xbox Live is not available in this account's region.".into()
+        },
+        2148916236 | 2148916237 => if zh {
+            "该账号需要完成实名/成人年龄验证。".into()
+        } else {
+            "This account requires adult verification on the Xbox website.".into()
+        },
+        2148916238 => if zh {
+            "该账号为未成年人账号，需由家庭组管理员在 Microsoft 家庭安全设置中授权后方可登录。".into()
+        } else {
+            "This is a child account and must be added to a Microsoft Family group by an adult.".into()
+        },
+        _ => format!("XSTS authentication error ({x_err}): {fallback_msg}"),
     }
 }
 
@@ -97,9 +538,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_uuid_matches_minecraft_standard() {
-        // Known Minecraft OfflinePlayer:Notch UUIDv3: b50ad385-829d-3141-a216-7e7d7539ba7f
-        assert_eq!(offline_uuid("Notch"), "b50ad385829d3141a2167e7d7539ba7f");
-        assert_eq!(offline_uuid("Steve").len(), 32);
+    fn validates_entitlements_ownership_strictly() {
+        let valid = r#"{"items":[{"name":"product_minecraft"},{"name":"game_minecraft"}]}"#;
+        assert!(verify_entitlements_payload(valid).expect("parse"));
+
+        let empty = r#"{"items":[]}"#;
+        assert!(!verify_entitlements_payload(empty).expect("parse"));
+
+        let unrelated = r#"{"items":[{"name":"other_product"}]}"#;
+        assert!(!verify_entitlements_payload(unrelated).expect("parse"));
+    }
+
+    #[test]
+    fn rejects_unverified_or_expired_or_dummy_tokens() {
+        let valid = Account {
+            username: "Steve".into(),
+            uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+            access_token: "eyJhbGciOiJSUzI1NiJ9.valid.token".into(),
+            refresh_token: "M.R3_BAY.refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(12),
+            ownership_verified: true,
+            xuid: Some("12345".into()),
+        };
+        assert!(valid.is_token_valid());
+
+        let mut dummy = valid.clone();
+        dummy.access_token = "0".into();
+        assert!(!dummy.is_token_valid());
+
+        let mut unverified = valid.clone();
+        unverified.ownership_verified = false;
+        assert!(!unverified.is_token_valid());
+
+        let mut expired = valid;
+        expired.expires_at = Utc::now() - chrono::Duration::minutes(5);
+        assert!(!expired.is_token_valid());
     }
 }

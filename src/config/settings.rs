@@ -6,7 +6,7 @@ use std::str::FromStr;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{Account, AccountType};
+use crate::auth::Account;
 use crate::error::{Result, WmlError};
 use crate::i18n::LanguageSetting;
 
@@ -62,7 +62,7 @@ pub struct Config {
     pub extra_jvm_args: Vec<String>,
     /// Whether instances isolate game files into `versions/<name>/` by default.
     pub isolate_versions: bool,
-    /// Whether to stream live Minecraft stdout/stderr to the terminal by default.
+    /// Whether to stream live game stdout/stderr to the terminal by default.
     pub show_game_log: bool,
     /// Maximum concurrent downloads.
     pub max_concurrent_downloads: usize,
@@ -72,17 +72,35 @@ pub struct Config {
     pub window_height: Option<u32>,
     /// Fullscreen flag.
     pub fullscreen: bool,
-    /// Saved accounts (offline by default; extensible to official Microsoft accounts).
+    /// Authenticated Microsoft accounts with verified game ownership.
+    #[serde(default, deserialize_with = "deserialize_verified_accounts")]
     pub accounts: Vec<Account>,
-    /// Active account username or id.
+    /// Active authenticated account username.
     pub selected_account: Option<String>,
-    /// Optional custom Microsoft OAuth Client ID (for future official login support).
+    /// Azure Application (Client) ID for Microsoft OAuth2 sign-in.
     pub msa_client_id: Option<String>,
+}
+
+fn deserialize_verified_accounts<'de, D>(deserializer: D) -> std::result::Result<Vec<Account>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let accounts = raw_items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Account>(v).ok())
+        .filter(|a| {
+            a.ownership_verified
+                && !a.refresh_token.trim().is_empty()
+                && !a.access_token.trim().is_empty()
+                && a.access_token != "0"
+        })
+        .collect();
+    Ok(accounts)
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let default_account = Account::offline("Player");
         Self {
             language: LanguageSetting::Auto,
             selected_instance: None,
@@ -98,8 +116,8 @@ impl Default for Config {
             window_width: None,
             window_height: None,
             fullscreen: false,
-            selected_account: Some(default_account.username.clone()),
-            accounts: vec![default_account],
+            accounts: Vec::new(),
+            selected_account: None,
             msa_client_id: None,
         }
     }
@@ -113,10 +131,18 @@ impl Config {
         let content = fs::read_to_string(path).map_err(|e| WmlError::io_path(path, e))?;
         let mut cfg: Self = serde_json::from_str(&content)
             .map_err(|e| WmlError::json(format!("reading config '{}'", path.display()), e))?;
-        if cfg.accounts.is_empty() {
-            let acc = Account::offline("Player");
-            cfg.selected_account = Some(acc.username.clone());
-            cfg.accounts.push(acc);
+
+        // Retain only verified official accounts; discard any unverified legacy entries.
+        cfg.accounts.retain(|a| {
+            a.ownership_verified
+                && !a.refresh_token.trim().is_empty()
+                && !a.access_token.trim().is_empty()
+                && a.access_token != "0"
+        });
+        if let Some(sel) = &cfg.selected_account {
+            if !cfg.accounts.iter().any(|a| &a.username == sel) {
+                cfg.selected_account = cfg.accounts.first().map(|a| a.username.clone());
+            }
         }
         if cfg.max_concurrent_downloads == 0 {
             cfg.max_concurrent_downloads = 16;
@@ -134,33 +160,30 @@ impl Config {
         Ok(())
     }
 
-    pub fn active_account(&self) -> Account {
+    /// Returns the currently selected verified account, or `AuthenticationRequired` if none exists.
+    pub fn active_account(&self) -> Result<&Account> {
         if let Some(selected) = &self.selected_account {
             if let Some(acc) = self.accounts.iter().find(|a| &a.username == selected) {
-                return acc.clone();
+                return Ok(acc);
             }
         }
         self.accounts
             .first()
-            .cloned()
-            .unwrap_or_else(|| Account::offline("Player"))
+            .ok_or(WmlError::AuthenticationRequired)
     }
 
-    pub fn add_or_select_offline(&mut self, username: &str) -> Result<Account> {
-        validate_username(username)?;
+    /// Inserts or updates a verified official account and selects it as active.
+    pub fn upsert_account(&mut self, account: Account) {
+        self.selected_account = Some(account.username.clone());
         if let Some(existing) = self
             .accounts
-            .iter()
-            .find(|a| a.account_type == AccountType::Offline && a.username == username)
-            .cloned()
+            .iter_mut()
+            .find(|a| a.uuid == account.uuid || a.username == account.username)
         {
-            self.selected_account = Some(existing.username.clone());
-            return Ok(existing);
+            *existing = account;
+        } else {
+            self.accounts.push(account);
         }
-        let acc = Account::offline(username);
-        self.accounts.push(acc.clone());
-        self.selected_account = Some(acc.username.clone());
-        Ok(acc)
     }
 
     pub fn get_key(&self, key: &str) -> Result<String> {
@@ -282,7 +305,7 @@ impl Config {
                     self.selected_account = Some(trimmed.to_string());
                 } else {
                     return Err(WmlError::Account(format!(
-                        "Account '{trimmed}' not found; add it first with `wml account add-offline {trimmed}`"
+                        "Authenticated account '{trimmed}' not found; sign in first with `wml account login`"
                     )));
                 }
             }
@@ -344,24 +367,6 @@ fn parse_opt_u32(key: &str, value: &str) -> Result<Option<u32>> {
     Ok(Some(parsed))
 }
 
-pub fn validate_username(username: &str) -> Result<()> {
-    let trimmed = username.trim();
-    if trimmed.is_empty() || trimmed.len() > 16 {
-        return Err(WmlError::Account(
-            "Username must be 1 to 16 characters long".into(),
-        ));
-    }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(WmlError::Account(
-            "Username may only contain ASCII letters, digits, and underscores".into(),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +376,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("config.json");
         let mut cfg = Config::default();
+        assert!(cfg.active_account().is_err());
         cfg.set_key("download_source", "bmclapi").expect("set");
         cfg.set_key("max_memory_mb", "4096").expect("set");
         cfg.set_key("show_game_log", "true").expect("set");
@@ -380,5 +386,31 @@ mod tests {
         assert_eq!(loaded.download_source, DownloadSource::Bmclapi);
         assert_eq!(loaded.max_memory_mb, 4096);
         assert!(loaded.show_game_log);
+        assert!(loaded.accounts.is_empty());
+    }
+
+    #[test]
+    fn legacy_offline_config_entries_are_discarded_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.json");
+        let legacy_json = r#"{
+            "download_source": "bmclapi",
+            "selected_account": "Player",
+            "accounts": [
+                {
+                    "username": "Player",
+                    "uuid": "00000000000000000000000000000000",
+                    "kind": "offline",
+                    "access_token": "0"
+                }
+            ]
+        }"#;
+        fs::write(&path, legacy_json).expect("write");
+
+        let loaded = Config::load(&path).expect("load legacy config");
+        assert_eq!(loaded.download_source, DownloadSource::Bmclapi);
+        assert!(loaded.accounts.is_empty());
+        assert!(loaded.selected_account.is_none());
+        assert!(loaded.active_account().is_err());
     }
 }
