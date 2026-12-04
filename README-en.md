@@ -30,7 +30,7 @@ A fast, lightweight, cross-platform command-line launcher for Java Edition writt
 - **Standardized compressed error bundles & optional game logs**:
   - Pass `--with-log` to stream live console output while always logging to disk.
   - Automatically exports a redacted `.zip` diagnostic bundle (`summary.json`, `wml.log`, `game-stdout.log`, `game-stderr.log`, latest `crash-report.txt`) on crash/failure or manually via `wml log export`.
-- **Download mirrors**: Switch between `official` and `bmclapi` mirrors.
+- **Official download endpoints only**: Downloads game manifests, client binaries, libraries, assets, and mod loader metadata exclusively from official endpoints.
 
 ---
 
@@ -62,34 +62,31 @@ wml acc status
 wml --help
 wml cfg path
 
-# 3. Optionally switch to BMCLAPI mirror
-wml cfg set download_source bmclapi
-
-# 4. List available remote game and mod loader versions
+# 3. List available remote game and mod loader versions
 wml ver --type release --limit 15
 wml ver --loader neoforge --mc 1.21.4
 
-# 5. Install Vanilla or modded instances (with optional alias -a and default -s)
+# 4. Install Vanilla or modded instances (with optional alias -a and default -s)
 wml i 1.21.4 --select
 wml i 1.21.4 -l fabric -n fabric-214 -a fab
 wml i 1.21.4 -l neoforge -n nf-214 -a nf --select
 
-# 6. Inspect & install modpacks / archives (.mrpack / .zip / .tar.gz / .7z)
+# 5. Inspect & install modpacks / archives (.mrpack / .zip / .tar.gz / .7z)
 wml mp inspect pack.mrpack
 wml mp i pack.mrpack -n my-pack -a pack --select
 
-# 7. List instances (with IDs, aliases & status) and manage aliases
+# 6. List instances (with IDs, aliases & status) and manage aliases
 wml ls
 wml al add 1 main           # Add alias 'main' to instance #1
 wml select 1                # Set instance #1 as default
 
-# 8. Launch directly (requires verified authentication and ownership)
+# 7. Launch directly (requires verified authentication and ownership)
 wml                         # Launches default instance (or prints help on first run)
 wml 1                       # Launches instance #1 by numeric ID
 wml nf --with-log           # Launches by alias 'nf' with live console logs
 wml nf --dry-run            # Prints redacted Java command without launching
 
-# 9. Language, memory, and diagnostic log bundles
+# 8. Language, memory, and diagnostic log bundles
 wml cfg set language en
 wml cfg set max_memory_mb 4096
 wml log export

@@ -34,7 +34,7 @@
 - **标准化压缩错误日志包 & 可选游戏日志**：
   - 启动时附加 `--with-log` 可实时查看游戏控制台输出；后台始终记录游戏日志。
   - 发生异常或游戏崩溃时自动打包标准化 `.zip` 诊断报告（含 `summary.json`、`wml.log`、`game-stdout.log`、`game-stderr.log` 与最新 `crash-report.txt`，并自动对敏感令牌脱敏），也支持 `wml log export` 手动导出。
-- **国内镜像支持**：内置 `official` 与 `bmclapi` 下载源切换。
+- **纯官方下载源**：所有游戏清单、客户端文件、依赖库、资源文件与加载器元数据均直接从官方源获取，不依赖第三方游戏文件镜像。
 
 ---
 
@@ -66,34 +66,31 @@ wml acc status
 wml --help
 wml cfg path
 
-# 3. 国内网络可先切换到 BMCLAPI 镜像源（可选）
-wml cfg set download_source bmclapi
-
-# 4. 查看远端版本与加载器版本
+# 3. 查看远端版本与加载器版本
 wml ver --type release --limit 15
 wml ver --loader neoforge --mc 1.21.4
 
-# 5. 安装原版或带加载器的实例（支持直接指定别名 -a 并设为默认 -s）
+# 4. 安装原版或带加载器的实例（支持直接指定别名 -a 并设为默认 -s）
 wml i 1.21.4 --select
 wml i 1.21.4 -l fabric -n fabric-214 -a fab
 wml i 1.21.4 -l neoforge -n nf-214 -a nf --select
 
-# 6. 检查并安装整合包 / 压缩包（.mrpack / .zip / .tar.gz / .7z）
+# 5. 检查并安装整合包 / 压缩包（.mrpack / .zip / .tar.gz / .7z）
 wml mp inspect pack.mrpack
 wml mp i pack.mrpack -n my-pack -a pack --select
 
-# 7. 查看实例列表（含 ID、别名与状态）并管理别名
+# 6. 查看实例列表（含 ID、别名与状态）并管理别名
 wml ls
 wml al add 1 main           # 为 1 号实例添加别名 main
 wml select 1                # 将 1 号实例设为默认启动项
 
-# 8. 直接启动游戏（需已完成正版登录与所有权校验）
+# 7. 直接启动游戏（需已完成正版登录与所有权校验）
 wml                         # 启动默认实例（首次无默认实例时自动展示帮助）
 wml 1                       # 通过数字 ID 启动 1 号实例
 wml nf --with-log           # 通过别名启动并实时显示游戏控制台日志
 wml nf --dry-run            # 仅预览已脱敏的完整 Java 启动命令
 
-# 9. 语言切换、内存配置与诊断日志包
+# 8. 语言切换、内存配置与诊断日志包
 wml cfg set language zh
 wml cfg set max_memory_mb 4096
 wml log export

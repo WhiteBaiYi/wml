@@ -15,14 +15,12 @@ use crate::i18n::LanguageSetting;
 pub enum DownloadSource {
     #[default]
     Official,
-    Bmclapi,
 }
 
 impl fmt::Display for DownloadSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Official => write!(f, "official"),
-            Self::Bmclapi => write!(f, "bmclapi"),
         }
     }
 }
@@ -33,12 +31,21 @@ impl FromStr for DownloadSource {
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "official" | "mojang" => Ok(Self::Official),
-            "bmclapi" | "bmcl" => Ok(Self::Bmclapi),
             other => Err(WmlError::Config(format!(
-                "Unknown download_source '{other}'; expected 'official' or 'bmclapi'"
+                "Unknown download_source '{other}'; only 'official' is supported"
             ))),
         }
     }
+}
+
+fn deserialize_download_source<'de, D>(
+    deserializer: D,
+) -> std::result::Result<DownloadSource, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde_json::Value::deserialize(deserializer)?;
+    Ok(DownloadSource::Official)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +57,8 @@ pub struct Config {
     pub selected_instance: Option<String>,
     /// Optional persistent override for game data storage directory.
     pub data_dir: Option<PathBuf>,
-    /// Download source (`official` or `bmclapi`).
+    /// Download source (strictly `official`).
+    #[serde(default, deserialize_with = "deserialize_download_source")]
     pub download_source: DownloadSource,
     /// Optional explicit Java executable path.
     pub java_path: Option<PathBuf>,
@@ -377,13 +385,14 @@ mod tests {
         let path = tmp.path().join("config.json");
         let mut cfg = Config::default();
         assert!(cfg.active_account().is_err());
-        cfg.set_key("download_source", "bmclapi").expect("set");
+        cfg.set_key("download_source", "official").expect("set");
+        assert!(cfg.set_key("download_source", "bmclapi").is_err());
         cfg.set_key("max_memory_mb", "4096").expect("set");
         cfg.set_key("show_game_log", "true").expect("set");
         cfg.save(&path).expect("save");
 
         let loaded = Config::load(&path).expect("load");
-        assert_eq!(loaded.download_source, DownloadSource::Bmclapi);
+        assert_eq!(loaded.download_source, DownloadSource::Official);
         assert_eq!(loaded.max_memory_mb, 4096);
         assert!(loaded.show_game_log);
         assert!(loaded.accounts.is_empty());
@@ -408,7 +417,7 @@ mod tests {
         fs::write(&path, legacy_json).expect("write");
 
         let loaded = Config::load(&path).expect("load legacy config");
-        assert_eq!(loaded.download_source, DownloadSource::Bmclapi);
+        assert_eq!(loaded.download_source, DownloadSource::Official);
         assert!(loaded.accounts.is_empty());
         assert!(loaded.selected_account.is_none());
         assert!(loaded.active_account().is_err());

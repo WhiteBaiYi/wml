@@ -311,7 +311,6 @@ fn translate_arg(cmd: &str, arg_id: &str) -> Option<&'static str> {
     match (cmd, arg_id) {
         (_, "lang") => Some("临时指定界面语言"),
         (_, "dir") => Some("覆盖数据存储根目录（Windows 默认 ./.wml，Linux 遵循 XDG 规范）"),
-        (_, "mirror") => Some("临时覆盖下载源镜像"),
         (_, "json") => Some("在支持的子命令中输出标准 JSON 至 stdout"),
         (_, "quiet") => Some("静默模式：隐藏进度条与非必要提示"),
         (_, "verbose") => Some("提高诊断日志级别（-v 信息，-vv 调试）"),
@@ -367,7 +366,7 @@ pub fn resolve_subcommand_from_args<'a>(
         if tok == "--" {
             break;
         }
-        if matches!(tok.as_str(), "-d" | "--dir" | "--mirror" | "--lang") {
+        if matches!(tok.as_str(), "-d" | "--dir" | "--lang") {
             let _ = iter.next();
             continue;
         }

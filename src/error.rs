@@ -158,9 +158,9 @@ impl WmlError {
                 "Ensure the signed-in Microsoft account owns Java Edition and has created a player profile, then run `wml acc login` again.".into()
             }),
             Self::Network { .. } | Self::HttpStatus { .. } => Some(if zh {
-                "请检查网络连接，或切换国内镜像源：`--mirror bmclapi` 或 `wml cfg set download_source bmclapi`。".into()
+                "请检查网络连接或系统代理设置后重试。".into()
             } else {
-                "Check your network connection or try switching download mirror via `--mirror bmclapi` or `wml config set download_source bmclapi`.".into()
+                "Check your network connection or proxy settings and retry.".into()
             }),
             Self::ChecksumMismatch { .. } => Some(if zh {
                 "下载的文件可能已损坏或不完整，重新运行原命令即可自动重试下载。".into()
