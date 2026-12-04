@@ -10,8 +10,8 @@ use crate::minecraft::{LoaderKind, VersionFilter};
 #[command(
     name = "wml",
     version,
-    about = "WML - Cross-platform command-line Minecraft launcher",
-    after_help = "Examples:\n  wml                                     Launch default instance (or show help on first run)\n  wml 1                                   Launch instance #1 by numeric ID\n  wml nf --with-log                       Launch instance by alias 'nf' with live console output\n  wml i 1.21.4 -l neoforge -a nf --select Install NeoForge 1.21.4 with alias 'nf' as default\n  wml al add 1 survival                   Add alias 'survival' to instance #1\n  wml ls                                  List locally installed instances with IDs and aliases\n  wml ver --type release --limit 15       List recent official Minecraft releases\n  wml mp i pack.mrpack -a pack --select   Install a Modrinth/CurseForge/7z/tar.gz pack\n  wml log export                          Export a standardized compressed diagnostic bundle",
+    about = "WML - Cross-platform command-line game launcher",
+    after_help = "Examples:\n  wml                                     Launch default instance (or show help on first run)\n  wml acc login                           Sign in with Microsoft account & verify game ownership\n  wml 1                                   Launch instance #1 by numeric ID\n  wml nf --with-log                       Launch instance by alias 'nf' with live console output\n  wml i 1.21.4 -l neoforge -a nf --select Install NeoForge 1.21.4 with alias 'nf' as default\n  wml al add 1 survival                   Add alias 'survival' to instance #1\n  wml ls                                  List locally installed instances with IDs and aliases\n  wml ver --type release --limit 15       List recent official releases\n  wml mp i pack.mrpack -a pack --select   Install a Modrinth/CurseForge/7z/tar.gz pack\n  wml log export                          Export a standardized compressed diagnostic bundle",
     subcommand_precedence_over_arg = true
 )]
 pub struct Cli {
@@ -90,11 +90,11 @@ pub struct LaunchArgs {
     #[arg(value_name = "INSTANCE|ID|ALIAS")]
     pub instance: Option<String>,
 
-    /// Stream live Minecraft stdout/stderr to the terminal while running
+    /// Stream live game stdout/stderr to the terminal while running
     #[arg(long = "with-log", help_heading = "Launch Options")]
     pub with_log: bool,
 
-    /// Disable live Minecraft log streaming even if enabled in config
+    /// Disable live game log streaming even if enabled in config
     #[arg(
         long = "no-log",
         conflicts_with = "with_log",
@@ -115,20 +115,11 @@ pub struct LaunchArgs {
     )]
     pub memory: Option<u32>,
 
-    /// Temporary offline username override for this run
-    #[arg(
-        short = 'u',
-        long = "username",
-        value_name = "NAME",
-        help_heading = "Launch Options"
-    )]
-    pub username: Option<String>,
-
     /// Run in shared root data directory instead of isolated instance directory
     #[arg(long = "no-isolate", help_heading = "Launch Options")]
     pub no_isolate: bool,
 
-    /// Print the resolved Java command and arguments without starting Minecraft
+    /// Print the resolved Java command and arguments (tokens redacted) without starting the game
     #[arg(long = "dry-run", help_heading = "Launch Options")]
     pub dry_run: bool,
 }
@@ -140,7 +131,6 @@ impl LaunchArgs {
             || self.no_log
             || self.java.is_some()
             || self.memory.is_some()
-            || self.username.is_some()
             || self.no_isolate
             || self.dry_run
     }
@@ -277,7 +267,7 @@ pub enum Commands {
         yes: bool,
     },
 
-    /// Manage player accounts (offline by default)
+    /// Manage verified player accounts (official authentication required)
     #[command(aliases = ["acc", "auth"])]
     Account {
         #[command(subcommand)]
@@ -371,34 +361,34 @@ pub enum ModpackCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum AccountCommands {
-    /// List configured accounts
+    /// Sign in via official OAuth2 device code and verify game ownership
+    #[command(aliases = ["add", "msa"])]
+    Login,
+
+    /// Refresh active account token and re-verify game ownership
+    #[command(aliases = ["reauth"])]
+    Refresh,
+
+    /// Show current authentication and ownership verification status
+    Status,
+
+    /// List verified accounts
     #[command(aliases = ["ls"])]
     List,
 
-    /// Add (or select) an offline account
-    #[command(aliases = ["add", "offline"])]
-    AddOffline {
-        /// In-game player name (1-16 alphanumeric/underscore characters)
-        username: String,
-    },
-
-    /// Select an existing account as active
+    /// Select an authenticated account as active
     #[command(aliases = ["use"])]
     Select {
         /// Username to activate
         username: String,
     },
 
-    /// Remove a saved account
-    #[command(aliases = ["rm"])]
+    /// Sign out and remove a saved account
+    #[command(aliases = ["rm", "logout"])]
     Remove {
         /// Username to remove
         username: String,
     },
-
-    /// Begin Microsoft official login (requires Mojang allowlisted Client ID)
-    #[command(aliases = ["msa", "login"])]
-    Microsoft,
 }
 
 #[derive(Debug, Subcommand)]

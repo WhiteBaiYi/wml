@@ -6,7 +6,7 @@ pub mod rules;
 pub mod version;
 
 pub use instance::{
-    ensure_version_files, fetch_vanilla_metadata, validate_instance_name, Instance,
+    ensure_version_files, fetch_vanilla_metadata, validate_instance_name, InstallState, Instance,
     InstanceRegistry, LoaderKind,
 };
 pub use manifest::{ManifestVersion, VersionFilter, VersionManifest};

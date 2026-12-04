@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use chrono::Utc;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::{Config, StoragePaths};
 use crate::download::{Checksum, DownloadTask, Downloader, MirrorConfig};
@@ -13,8 +13,8 @@ use crate::error::{Result, WmlError};
 use crate::loader::fabric::{fetch_fabric_like_profile, list_fabric_like_versions};
 use crate::loader::forgelike::{install_forgelike, list_forge_versions, list_neoforge_versions};
 use crate::minecraft::{
-    ensure_version_files, fetch_vanilla_metadata, validate_instance_name, Instance,
-    InstanceRegistry, LoaderKind,
+    ensure_version_files, fetch_vanilla_metadata, validate_instance_name, InstallState, Instance,
+    InstanceRegistry, LoaderKind, VersionMetadata,
 };
 use crate::ui::{format_bytes, format_speed, StepReporter};
 
@@ -53,7 +53,8 @@ pub async fn list_loader_versions(
 }
 
 /// Full end-to-end installation of a Vanilla or modded (Fabric / Quilt / Forge / NeoForge) instance
-/// with segmented step-by-step progress output.
+/// using write-ahead instance registration so interrupted or failed installs are always tracked
+/// in `instances.json` and can be resumed or cleanly removed with `wml rm`.
 pub async fn install_instance(
     req: &InstallRequest<'_>,
     paths: &StoragePaths,
@@ -96,29 +97,169 @@ pub async fn install_instance(
         .unwrap_or(default_name);
 
     validate_instance_name(&instance_name)?;
-    if registry.instances.contains_key(&instance_name) && !req.force {
-        return Err(WmlError::InstanceAlreadyExists {
-            name: instance_name,
-        });
+
+    // Allow resuming incomplete (`Installing` / `Failed`) instances without `--force`,
+    // while protecting completed (`Ready`) instances unless `--force` is passed.
+    let resuming_incomplete = if let Some(existing) = registry.instances.get(&instance_name) {
+        if existing.state == InstallState::Ready && !req.force {
+            return Err(WmlError::InstanceAlreadyExists {
+                name: instance_name,
+            });
+        }
+        existing.state != InstallState::Ready
+    } else {
+        false
+    };
+
+    // Write-ahead registration: persist the instance entry in `instances.json` with
+    // `state = Installing` BEFORE creating `versions/<name>/` or downloading any files.
+    // Even if the user presses Ctrl+C or the process crashes mid-install, `wml ls` and
+    // `wml rm <id|name|alias>` can immediately see and cleanly remove the directory.
+    let preserved_aliases = registry
+        .instances
+        .get(&instance_name)
+        .map(|old| old.aliases.clone())
+        .unwrap_or_default();
+
+    let registered = registry.upsert(Instance {
+        id: 0,
+        name: instance_name.clone(),
+        aliases: preserved_aliases,
+        state: InstallState::Installing,
+        minecraft_version: resolved_mc_version.clone(),
+        loader: req.loader,
+        loader_version: req.loader_version.map(str::to_string),
+        version_id: resolved_mc_version.clone(),
+        isolated: req.isolated,
+        created_at: Utc::now(),
+        last_played: None,
+        java_path: req.java_override.map(Path::to_path_buf),
+        max_memory_mb: None,
+    });
+    for alias in req.aliases {
+        registry.add_alias(&registered.name, alias)?;
     }
+    let pre_instance = registry.get(&registered.name)?.clone();
+    registry.save(&paths.instances_file())?;
 
     reporter.ok(&if zh {
+        if resuming_incomplete {
+            format!(
+                "已解析 Minecraft {} (需要 Java {}+，继续修复未完成实例 '{}' [ID: {}])",
+                resolved_mc_version,
+                vanilla_meta.required_java_major(),
+                pre_instance.name,
+                pre_instance.id
+            )
+        } else {
+            format!(
+                "已解析 Minecraft {} (需要 Java {}+，已预注册实例 '{}' [ID: {}])",
+                resolved_mc_version,
+                vanilla_meta.required_java_major(),
+                pre_instance.name,
+                pre_instance.id
+            )
+        }
+    } else if resuming_incomplete {
         format!(
-            "已解析 Minecraft {} (需要 Java {}+，实例名 '{}')",
+            "Resolved Minecraft {} (Java {}+ required, resuming incomplete instance '{}' [ID: {}])",
             resolved_mc_version,
             vanilla_meta.required_java_major(),
-            instance_name
+            pre_instance.name,
+            pre_instance.id
         )
     } else {
         format!(
-            "Resolved Minecraft {} (Java {}+ required, instance '{}')",
+            "Resolved Minecraft {} (Java {}+ required, pre-registered instance '{}' [ID: {}])",
             resolved_mc_version,
             vanilla_meta.required_java_major(),
-            instance_name
+            pre_instance.name,
+            pre_instance.id
         )
     });
 
-    let inst_dir = paths.version_dir(&instance_name);
+    // Execute the filesystem & network installation stages. If anything fails, mark the
+    // pre-registered instance as `Failed` in `instances.json` so it remains tracked and removable.
+    let outcome = execute_install_stages(
+        req,
+        &instance_name,
+        &resolved_mc_version,
+        vanilla_meta,
+        paths,
+        config,
+        downloader,
+        mirror,
+        reporter,
+        zh,
+    )
+    .await;
+
+    let (resolved_loader_ver, final_meta) = match outcome {
+        Ok(res) => res,
+        Err(err) => {
+            if let Ok(entry) = registry.get_mut(&instance_name) {
+                entry.state = InstallState::Failed;
+                if let Err(save_err) = registry.save(&paths.instances_file()) {
+                    warn!(error = %save_err, "failed to persist Failed state for instance");
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    // Final Step: Mark instance Ready and persist final metadata
+    reporter.next_step(crate::i18n::tr(
+        "Finalizing instance configuration",
+        "写入实例配置与元数据",
+    ));
+    if let Ok(entry) = registry.get_mut(&instance_name) {
+        entry.state = InstallState::Ready;
+        entry.loader_version = resolved_loader_ver;
+        entry.version_id = final_meta.id.clone();
+    }
+    let instance = registry.get(&instance_name)?.clone();
+    registry.save(&paths.instances_file())?;
+
+    if req.select_after || config.selected_instance.is_none() {
+        config.selected_instance = Some(instance.name.clone());
+        config.save(&paths.config_file())?;
+        reporter.ok(&if zh {
+            format!(
+                "已保存实例 '{}' (ID: {}) 并设为默认实例",
+                instance.name, instance.id
+            )
+        } else {
+            format!(
+                "Saved instance '{}' (ID: {}) and set as default",
+                instance.name, instance.id
+            )
+        });
+    } else {
+        reporter.ok(&if zh {
+            format!("已保存实例 '{}' (ID: {})", instance.name, instance.id)
+        } else {
+            format!("Saved instance '{}' (ID: {})", instance.name, instance.id)
+        });
+    }
+
+    info!(id = instance.id, instance = %instance.name, loader = %instance.loader, "installation complete");
+    Ok(instance)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_install_stages(
+    req: &InstallRequest<'_>,
+    instance_name: &str,
+    resolved_mc_version: &str,
+    vanilla_meta: VersionMetadata,
+    paths: &StoragePaths,
+    config: &Config,
+    downloader: &Downloader,
+    mirror: &MirrorConfig,
+    reporter: &StepReporter,
+    zh: bool,
+) -> Result<(Option<String>, VersionMetadata)> {
+    let inst_dir = paths.version_dir(instance_name);
     fs::create_dir_all(&inst_dir).map_err(|e| WmlError::io_path(&inst_dir, e))?;
 
     // Step 2: Download vanilla client JAR (needed early for Forge/NeoForge processors)
@@ -197,7 +338,7 @@ pub async fn install_instance(
             });
             let res = fetch_fabric_like_profile(
                 req.loader,
-                &resolved_mc_version,
+                resolved_mc_version,
                 req.loader_version,
                 downloader,
                 mirror,
@@ -232,7 +373,7 @@ pub async fn install_instance(
             let java_opt = req.java_override.or(config.java_path.as_deref());
             let (ver, child_meta) = install_forgelike(
                 req.loader,
-                &resolved_mc_version,
+                resolved_mc_version,
                 req.loader_version,
                 &client_jar,
                 vanilla_meta.required_java_major(),
@@ -257,8 +398,8 @@ pub async fn install_instance(
     // Steps for libraries, natives extraction, and game assets
     ensure_version_files(
         &final_meta,
-        &resolved_mc_version,
-        &instance_name,
+        resolved_mc_version,
+        instance_name,
         paths,
         &game_dir,
         downloader,
@@ -267,62 +408,7 @@ pub async fn install_instance(
     )
     .await?;
 
-    // Final Step: Register instance metadata
-    reporter.next_step(crate::i18n::tr(
-        "Finalizing instance configuration",
-        "写入实例配置与元数据",
-    ));
-    let preserved_aliases = registry
-        .instances
-        .get(&instance_name)
-        .map(|old| old.aliases.clone())
-        .unwrap_or_default();
-
-    let instance = registry.upsert(Instance {
-        id: 0,
-        name: instance_name.clone(),
-        aliases: preserved_aliases,
-        minecraft_version: resolved_mc_version,
-        loader: req.loader,
-        loader_version: resolved_loader_ver,
-        version_id: final_meta.id.clone(),
-        isolated: req.isolated,
-        created_at: Utc::now(),
-        last_played: None,
-        java_path: req.java_override.map(Path::to_path_buf),
-        max_memory_mb: None,
-    });
-
-    for alias in req.aliases {
-        registry.add_alias(&instance.name, alias)?;
-    }
-    let instance = registry.get(&instance.name)?.clone();
-    registry.save(&paths.instances_file())?;
-
-    if req.select_after || config.selected_instance.is_none() {
-        config.selected_instance = Some(instance.name.clone());
-        config.save(&paths.config_file())?;
-        reporter.ok(&if zh {
-            format!(
-                "已保存实例 '{}' (ID: {}) 并设为默认实例",
-                instance.name, instance.id
-            )
-        } else {
-            format!(
-                "Saved instance '{}' (ID: {}) and set as default",
-                instance.name, instance.id
-            )
-        });
-    } else {
-        reporter.ok(&if zh {
-            format!("已保存实例 '{}' (ID: {})", instance.name, instance.id)
-        } else {
-            format!("Saved instance '{}' (ID: {})", instance.name, instance.id)
-        });
-    }
-
-    info!(id = instance.id, instance = %instance.name, loader = %instance.loader, "installation complete");
-    Ok(instance)
+    Ok((resolved_loader_ver, final_meta))
 }
 
 /// Returns the exact number of segmented steps `install_instance` performs for a given loader.

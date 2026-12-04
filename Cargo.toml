@@ -1,9 +1,9 @@
 [package]
 name = "wml"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Cross-platform command-line Minecraft launcher written in Rust"
+description = "Cross-platform command-line game launcher written in Rust"
 readme = "README.md"
 
 [dependencies]
@@ -20,7 +20,6 @@ tar = "0.4"
 sevenz-rust = { version = "0.6", default-features = false }
 sha1 = "0.10"
 sha2 = "0.10"
-md-5 = "0.10"
 directories = "5.0"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
