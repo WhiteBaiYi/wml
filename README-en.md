@@ -6,44 +6,42 @@ A fast, lightweight, cross-platform command-line launcher for Java Edition writt
 
 > **Disclaimer**: WML is an independent open-source project. **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
 >
-> **Authentication & Ownership Compliance**: In strict compliance with the Mojang EULA and Usage Guidelines, WML requires official Microsoft OAuth2 authentication and verifies Java Edition ownership via `/entitlements/mcstore` and `/minecraft/profile` before enabling gameplay (see [`src/auth/mod.rs`](src/auth/mod.rs) and [`src/launch/args.rs`](src/launch/args.rs)). WML does **not** support offline mode or any mechanism to bypass authentication, ownership, or license checks.
+> **Authentication & Ownership Compliance**: In strict compliance with the Mojang EULA and Usage Guidelines, WML requires official Microsoft OAuth2 authentication and verifies Java Edition ownership via `/entitlements/mcstore` and `/minecraft/profile` before enabling gameplay (see [`crates/wml-core/src/auth/mod.rs`](crates/wml-core/src/auth/mod.rs) and [`crates/wml-core/src/launch/args.rs`](crates/wml-core/src/launch/args.rs)). WML does **not** support offline mode or any mechanism to bypass authentication, ownership, or license checks.
 
 ---
 
 ## Features
 
-- **Mandatory authentication & game ownership verification**: Implements full official OAuth2 device-code sign-in, Xbox Live & XSTS token exchange, `/entitlements/mcstore` license check, and `/minecraft/profile` verification. Gameplay is strictly blocked unless authentication and ownership are verified (no offline mode).
-- **Cross-platform single binary**: Native support for Windows, Linux, and macOS using pure-Rust TLS (`rustls`) and compression crates — zero OpenSSL or OS-specific runtime dependencies.
-- **Direct launching**: No `.sh` / `.bat` launch scripts; run `wml` to start your default instance, or launch any instance directly by name, alias, or numeric ID (`wml 1`, `wml nf`).
-- **`clig.dev` CLI design**: Intuitive shorthands (`i`, `ls`, `ver`, `r`, `mp`, `al`, `cfg`, `acc`, `log`), automatic help on first run, contextual `--help` error hints, `--json`, `--quiet`, `--verbose`, and `--no-color`.
-- **Bilingual UI (Chinese & English)**: Automatically detects system locale (`zh` / `en`), overridable via `--lang zh|en` or `wml cfg set language zh|en|auto`.
-- **Full-era vanilla support**: Install and launch `release`, `snapshot`, `old_beta`, and `old_alpha` versions, handling both modern `arguments` and legacy `minecraftArguments`, version-scoped native extraction, and `legacy`/`pre-1.6` asset mapping.
-- **Mod loaders**: Built-in installation and `inheritsFrom` merging for **Fabric**, **Quilt**, **Forge**, and **NeoForge**.
-- **Multi-format modpacks & archives**: Inspect and install `.mrpack` (Modrinth), `.zip` (CurseForge / MultiMC / generic), `.tar.gz` / `.tgz`, `.tar`, and `.7z` archives.
-- **Write-ahead registration, IDs & aliases**: Pre-registers instances with lifecycle states (`installing` / `failed` / `ready`) before downloading so interrupted installs can always be resumed or removed via `wml rm`; auto-assigns stable numeric IDs and custom aliases.
-- **Segmented install & download progress**: Step-by-step stage display with byte progress bars, concurrent transfer speed, active filename display, and cached vs. downloaded summaries.
-- **Platform-standard storage paths**:
-  - **Windows default**: `.\.wml` in the current working directory.
-  - **Linux default**: XDG Base Directory standard (`~/.config/wml`, `~/.local/share/wml`, `~/.cache/wml`, `~/.local/state/wml/logs`).
-  - **macOS default**: Standard `Library/Application Support/wml`, `Library/Caches/wml`, `Library/Logs/wml`.
-  - Override anytime with `--dir <PATH>`, `WML_DIR`, or `wml cfg set data_dir <PATH>`.
-- **Standardized compressed error bundles & optional game logs**:
-  - Pass `--with-log` to stream live console output while always logging to disk.
-  - Automatically exports a redacted `.zip` diagnostic bundle (`summary.json`, `wml.log`, `game-stdout.log`, `game-stderr.log`, latest `crash-report.txt`) on crash/failure or manually via `wml log export`.
-- **Official download endpoints only**: Downloads game manifests, client binaries, libraries, assets, and mod loader metadata exclusively from official endpoints.
+- **Out-of-the-box authentication & isolated encrypted credentials**:
+  - Embeds WML's Mojang-approved Microsoft OAuth2 Client ID so `wml auth login` works out of the box (still overridable via `WML_MSA_CLIENT_ID` or `config.toml`).
+  - **Zero plaintext tokens & strict isolation from game directories**: Account tokens are stored primarily in your OS credential store (Windows Credential Manager, macOS Keychain, or pure-Rust Linux Secret Service) and automatically fall back to ChaCha20-Poly1305 AEAD encryption (`credentials.enc`, protected by Windows DPAPI or Unix `0700`/`0600` permissions) inside an OS user-private `secrets` directory — never inside `.\.wml` or `--dir`.
+- **Local-first official Java runtime management & per-instance `instance.toml`**:
+  - **No silent downloads by default**: Scans your local system Java and WML-managed runtimes first (`java.auto_download = false` by default) and only prompts before downloading an official Mojang runtime when a required version is missing.
+  - Global `config.toml` provides a default `[java]` template, and each installed instance receives its own `versions/<name>/instance.toml` editable by hand or via `wml inst set` (Java, memory, JVM args, window size, isolation).
+  - Manage runtimes anytime with `wml java ls`, `install`, `use`, and `rm`.
+- **Three-group CLI hierarchy & unified sub-verbs**:
+  - Top-level commands are organized into **Play**, **Manage**, and **Tools** with consistent sub-verbs (`ls` / `info` / `add`(`install`) / `set` / `use` / `rm`); `wml install` (`i`) unifies both installation and remote version search (`wml i -s`, `wml i -s 26.2 -l fabric --limit 5`, `wml i <version|archive>`).
+  - Legacy top-level commands (`launch`, `select`, `ver`, `rm`, `al`, `info`, `account`, `list --remote`) remain available as hidden compatibility aliases.
+- **First-run setup wizard & comment-preserving `config.toml`**:
+  - Guides interactive first-run setup (language, version isolation, local Java scan, optional sign-in) and generates `config.toml` with comments localized to the chosen language (re-runnable via `wml init`).
+  - Separates user preferences (`config.toml`, edited via `toml_edit` to preserve comments), mutable state (`state.json`), instance registry (`instances.json`), and credentials — all written atomically, with automatic migration from legacy `config.json` that scrubs plaintext tokens.
+- **Cross-platform single binary**: Native support for Windows, Linux, and macOS using pure-Rust TLS (`rustls`), encryption, and compression crates — zero OpenSSL or C `libdbus` dependencies.
+- **Full-era vanilla, mod loaders & multi-format modpacks**: Supports `release`, `snapshot`, `old_beta`, `old_alpha`, **Fabric / Quilt / Forge / NeoForge**, and `.mrpack` / `.zip` / `.tar.gz` / `.tar` / `.7z` archives.
+- **Write-ahead registration & standardized compressed error bundles**: Tracks instance lifecycle (`installing` / `failed` / `ready`) and exports redacted `.zip` diagnostic bundles on crash or via `wml log export`.
+- **Official download endpoints only**: Fetches all manifests, clients, libraries, assets, mod loaders, and Java runtimes exclusively from official endpoints.
 
 ---
 
 ## Installation & Build
 
-### Option 1: Prebuilt Binary
+### Option 1: Prebuilt Binary (Recommended)
 Download the `.zip` archive for your platform from Releases (containing the binary + `LICENSE`), extract it, and place the binary on your `PATH` or in your working directory.
 
 ### Option 2: Build from Source
 Requires the Rust toolchain (Edition 2021):
 
 ```bash
-cargo build --release
+cargo build --release --package wml-cli --bin wml
 ```
 
 The binary will be produced at `target/release/wml` (`target\release\wml.exe` on Windows).
@@ -53,40 +51,45 @@ The binary will be produced at `target/release/wml` (`target\release\wml.exe` on
 ## Quick Start
 
 ```bash
-# 1. Configure your approved OAuth2 Client ID and sign in (verifies game ownership)
-wml cfg set msa_client_id <YOUR_CLIENT_ID>
-wml acc login
-wml acc status
+# 1. Run the interactive first-run wizard (or sign in directly)
+wml init
+wml auth login
+wml auth status
 
-# 2. View help and resolved storage paths
+# 2. View grouped help and resolved storage paths
 wml --help
 wml cfg path
 
-# 3. List available remote game and mod loader versions
-wml ver --type release --limit 15
-wml ver --loader neoforge --mc 1.21.4
+# 3. Inspect local/managed Java or install an official Mojang runtime on demand
+wml java ls
+wml java install 21
+wml java use auto
 
-# 4. Install Vanilla or modded instances (with optional alias -a and default -s)
+# 4. Search remote Minecraft and mod loader versions (supports 1.x and 26.x+ CalVer)
+wml i -s                                    # List recent official releases
+wml i -s 26.2 -l fabric --limit 5           # List 5 Fabric versions for Minecraft 26.2
+wml i -s 26.2 -l neoforge --limit 5         # List 5 NeoForge versions for Minecraft 26.2
+
+# 5. Unified install: Minecraft versions (with loaders) or local modpack archives
 wml i 1.21.4 --select
-wml i 1.21.4 -l fabric -n fabric-214 -a fab
 wml i 1.21.4 -l neoforge -n nf-214 -a nf --select
+wml i pack.mrpack -n my-pack -a pack --select
 
-# 5. Inspect & install modpacks / archives (.mrpack / .zip / .tar.gz / .7z)
-wml mp inspect pack.mrpack
-wml mp i pack.mrpack -n my-pack -a pack --select
-
-# 6. List instances (with IDs, aliases & status) and manage aliases
+# 6. Manage instances (list, default, info, instance.toml settings, aliases, remove)
 wml ls
-wml al add 1 main           # Add alias 'main' to instance #1
-wml select 1                # Set instance #1 as default
+wml use 1
+wml inst info 1
+wml inst set 1 --java 21 --memory 4096 --jvm-args "-XX:+UseG1GC" --width 1280 --height 720
+wml inst alias add 1 main
+wml inst rm 1
 
 # 7. Launch directly (requires verified authentication and ownership)
-wml                         # Launches default instance (or prints help on first run)
+wml                         # Launches default instance
 wml 1                       # Launches instance #1 by numeric ID
 wml nf --with-log           # Launches by alias 'nf' with live console logs
-wml nf --dry-run            # Prints redacted Java command without launching
+wml nf --java 21 --dry-run  # Prints redacted Java command without launching
 
-# 8. Language, memory, and diagnostic log bundles
+# 8. Config (preserves comments) and diagnostic bundles
 wml cfg set language en
 wml cfg set max_memory_mb 4096
 wml log export
@@ -96,20 +99,28 @@ wml log export
 
 ## Command Reference
 
-| Command | Aliases | Description |
+### Play
+| Command | Alias | Description |
 | :--- | :--- | :--- |
-| `wml [INSTANCE\|ID\|ALIAS]` | `launch` (`r`, `run`, `start`) | Launch default or specified instance (requires verified ownership) |
-| `wml account` | `acc`, `auth` | Official sign-in (`login`), refresh (`refresh`), status, list/select/logout |
-| `wml install <VERSION>` | `i`, `add` | Install Vanilla, Fabric, Quilt, Forge, or NeoForge instance |
-| `wml list` | `ls`, `l` | List local instances with IDs, aliases & status (`--remote` for remote) |
-| `wml versions` | `ver`, `v` | List available remote game or mod loader versions |
-| `wml modpack` | `mp`, `pack` | Inspect (`inspect`) or install (`install`) modpacks & archives |
-| `wml alias` | `al` | Manage custom instance aliases (`add` / `rm` / `ls`) |
-| `wml select <TARGET>` | `use` | Set default instance (by name, alias, or numeric ID) |
-| `wml info [TARGET]` | `show` | Show detailed instance information |
-| `wml remove <TARGET>` | `rm`, `del` | Remove an instance and its files (including incomplete/failed ones) |
-| `wml config` | `cfg` | Show, get, set, reset config or display storage paths |
-| `wml logs` | `log` | List, export (`.zip`), or clean diagnostic log bundles |
+| `wml [TARGET]` / `wml run [TARGET]` | `r` | Launch default or specified instance (name, alias, or ID) |
+| `wml install [VERSION\|ARCHIVE]` | `i` | Install MC versions/modpacks, or pass `-s` to search remote versions & loaders |
+| `wml ls` | - | List locally installed instances with IDs, aliases, and status |
+| `wml use <TARGET>` | - | Set default instance launched by bare `wml` |
+
+### Manage
+| Command | Alias | Description |
+| :--- | :--- | :--- |
+| `wml instance` | `inst` | Instance lifecycle: `ls` / `info` / `set` / `use` / `rm` / `alias` (`add`/`rm`/`ls`) |
+| `wml java` | - | Java runtime management: `ls` / `install` / `use` / `rm` |
+| `wml auth` | `acc` | Official Microsoft accounts: `login` / `logout` / `status` / `refresh` / `ls` / `use` |
+| `wml config` | `cfg` | Primary `config.toml`: `ls` / `get` / `set` (comment-preserving) / `reset` / `path` |
+| `wml modpack` | `mp` | Inspect (`inspect`) or install (`install`) modpacks & archives |
+
+### Tools
+| Command | Alias | Description |
+| :--- | :--- | :--- |
+| `wml init` | - | Interactive first-run setup wizard (language, isolation, Java scan, login) |
+| `wml logs` | `log` | List (`ls`), export `.zip` diagnostic bundle (`export`), or clean (`clean`) |
 
 ---
 

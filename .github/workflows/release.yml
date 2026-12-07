@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.3.0)"
+        description: "Release tag to build and publish (e.g. v0.4.0)"
         required: true
         type: string
-        default: "v0.3.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -81,13 +81,13 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           WML_MSA_CLIENT_ID: ${{ secrets.WML_MSA_CLIENT_ID }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --package wml-cli --bin wml --target ${{ matrix.target }}
 
       - name: Build release binary
         if: matrix.cross_linux_arm != true
         env:
           WML_MSA_CLIENT_ID: ${{ secrets.WML_MSA_CLIENT_ID }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --package wml-cli --bin wml --target ${{ matrix.target }}
 
       - name: Package ZIP (Unix)
         if: runner.os != 'Windows'
