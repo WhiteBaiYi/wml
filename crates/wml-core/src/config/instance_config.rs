@@ -1,0 +1,403 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+use crate::config::atomic::atomic_write_str;
+use crate::config::{Config, InstanceOverrides, JavaPreference};
+use crate::error::{Result, WmlError};
+use crate::i18n::Language;
+
+pub const INSTANCE_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    INSTANCE_CONFIG_SCHEMA_VERSION
+}
+
+fn default_auto() -> String {
+    "auto".to_string()
+}
+
+/// Instance-level `[java]` section inside `versions/<instance>/instance.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceJavaConfig {
+    /// `"auto"` (follow global template / system default & auto-match), major version (`"8"`, `"17"`, `"21"`),
+    /// or explicit Java executable path.
+    #[serde(default = "default_auto")]
+    pub selection: String,
+    /// Optional override for automatic official Java runtime downloads (`None` inherits global config).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_download: Option<bool>,
+}
+
+impl Default for InstanceJavaConfig {
+    fn default() -> Self {
+        Self {
+            selection: default_auto(),
+            auto_download: None,
+        }
+    }
+}
+
+/// Per-instance configuration file stored at `versions/<instance>/instance.toml`.
+///
+/// Generated automatically from the global `config.toml` `[java]` template when creating
+/// an instance, and directly editable by users or via `wml instance set`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub java: InstanceJavaConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_jvm_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullscreen: Option<bool>,
+}
+
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: INSTANCE_CONFIG_SCHEMA_VERSION,
+            java: InstanceJavaConfig::default(),
+            max_memory_mb: None,
+            min_memory_mb: None,
+            extra_jvm_args: None,
+            isolated: None,
+            window_width: None,
+            window_height: None,
+            fullscreen: None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct InstanceConfigPatch {
+    pub java_selection: Option<String>,
+    pub java_auto_download: Option<Option<bool>>,
+    pub max_memory_mb: Option<Option<u32>>,
+    pub min_memory_mb: Option<Option<u32>>,
+    pub extra_jvm_args: Option<Option<Vec<String>>>,
+    pub isolated: Option<bool>,
+    pub window_width: Option<Option<u32>>,
+    pub window_height: Option<Option<u32>>,
+    pub fullscreen: Option<Option<bool>>,
+}
+
+impl InstanceConfig {
+    /// Creates an instance config seeded from the global `config.toml` `[java]` template.
+    pub fn from_global_template(
+        global: &Config,
+        java_override: Option<&str>,
+        isolated: bool,
+    ) -> Self {
+        let selection = java_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| global.java.selection.clone());
+        Self {
+            schema_version: INSTANCE_CONFIG_SCHEMA_VERSION,
+            java: InstanceJavaConfig {
+                selection: if selection.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    selection
+                },
+                auto_download: None,
+            },
+            max_memory_mb: None,
+            min_memory_mb: None,
+            extra_jvm_args: None,
+            isolated: Some(isolated),
+            window_width: None,
+            window_height: None,
+            fullscreen: None,
+        }
+    }
+
+    pub fn load_if_exists(path: &Path) -> Result<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(path).map_err(|e| WmlError::io_path(path, e))?;
+        let mut cfg: Self = toml::from_str(&raw).map_err(|e| {
+            WmlError::Config(format!(
+                "Failed to parse instance config '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if cfg.schema_version == 0 {
+            cfg.schema_version = INSTANCE_CONFIG_SCHEMA_VERSION;
+        }
+        if cfg.java.selection.trim().is_empty() {
+            cfg.java.selection = "auto".to_string();
+        }
+        Ok(Some(cfg))
+    }
+
+    pub fn to_overrides(&self) -> InstanceOverrides {
+        let pref = JavaPreference::parse(&self.java.selection);
+        InstanceOverrides {
+            java: if pref.is_auto() { None } else { Some(pref) },
+            java_auto_download: self.java.auto_download,
+            max_memory_mb: self.max_memory_mb,
+            min_memory_mb: self.min_memory_mb,
+            extra_jvm_args: self.extra_jvm_args.clone(),
+            isolated: self.isolated,
+            window_width: self.window_width,
+            window_height: self.window_height,
+            fullscreen: self.fullscreen,
+        }
+    }
+
+    pub fn render_commented_toml(&self, lang: Language) -> String {
+        let mem_line = match self.max_memory_mb {
+            Some(mb) => format!("max_memory_mb = {mb}"),
+            None => match lang {
+                Language::Zh => "# max_memory_mb = 4096  # 可选：覆盖全局最大堆内存（MiB）".into(),
+                Language::En => "# max_memory_mb = 4096  # Optional: override global max heap (MiB)".into(),
+            },
+        };
+        let isolated_line = match self.isolated {
+            Some(v) => format!("isolated = {v}"),
+            None => "isolated = true".into(),
+        };
+        let auto_dl_line = match self.java.auto_download {
+            Some(v) => format!("auto_download = {v}"),
+            None => match lang {
+                Language::Zh => "# auto_download = true  # 留空则继承主配置 config.toml 中的设置".into(),
+                Language::En => "# auto_download = true  # Leave commented to inherit global config.toml".into(),
+            },
+        };
+        let sel_quoted = Value::from(self.java.selection.as_str()).to_string();
+
+        match lang {
+            Language::Zh => format!(
+                r#"# WML 实例配置文件 (instance.toml)
+# 新建实例时自动基于主配置 config.toml 的默认模板生成，可直接手动编辑。
+schema_version = {schema_version}
+
+# 是否启用实例版本隔离
+{isolated_line}
+
+# 实例级内存覆盖
+{mem_line}
+
+[java]
+# 实例级 Java 选择策略（覆盖全局 config.toml）：
+#   "auto"          - 自动匹配版本所需 Java（优先托管官方运行时与系统默认 Java）
+#   "8" / "17" / "21" - 指定主版本号
+#   "/path/to/java" - 指定具体 Java 可执行文件路径
+selection = {sel_quoted}
+{auto_dl_line}
+"#,
+                schema_version = INSTANCE_CONFIG_SCHEMA_VERSION,
+            ),
+            Language::En => format!(
+                r#"# WML Instance Configuration (instance.toml)
+# Generated from the default template in config.toml; edit freely or use `wml instance set`.
+schema_version = {schema_version}
+
+# Isolate game files inside this instance directory
+{isolated_line}
+
+# Optional instance-level memory override
+{mem_line}
+
+[java]
+# Instance-level Java selection (overrides global config.toml):
+#   "auto"          - Auto-match required version using managed runtimes or system default Java
+#   "8" / "17" / "21" - Pin to a specific major Java version
+#   "/path/to/java" - Explicit path to a Java executable
+selection = {sel_quoted}
+{auto_dl_line}
+"#,
+                schema_version = INSTANCE_CONFIG_SCHEMA_VERSION,
+            ),
+        }
+    }
+
+    pub fn save_with_comments(&self, path: &Path, lang: Language) -> Result<()> {
+        atomic_write_str(path, &self.render_commented_toml(lang))
+    }
+
+    /// Patches `instance.toml` in-place via `toml_edit`, preserving user comments and formatting.
+    pub fn patch_file(
+        path: &Path,
+        patch: &InstanceConfigPatch,
+        global: &Config,
+        default_isolated: bool,
+        lang: Language,
+    ) -> Result<Self> {
+        let base = Self::load_if_exists(path)?
+            .unwrap_or_else(|| Self::from_global_template(global, None, default_isolated));
+        let existing_text = if path.is_file() {
+            fs::read_to_string(path).map_err(|e| WmlError::io_path(path, e))?
+        } else {
+            base.render_commented_toml(lang)
+        };
+
+        let mut doc: DocumentMut = existing_text.parse().map_err(|e| {
+            WmlError::Config(format!(
+                "Failed to parse instance TOML '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if doc.get("schema_version").is_none() {
+            doc["schema_version"] = toml_edit::value(INSTANCE_CONFIG_SCHEMA_VERSION as i64);
+        }
+
+        if let Some(sel) = &patch.java_selection {
+            let normalized = if sel.trim().is_empty() || sel.trim().eq_ignore_ascii_case("auto") {
+                "auto".to_string()
+            } else {
+                sel.trim().to_string()
+            };
+            ensure_table(&mut doc, "java")["selection"] = toml_edit::value(normalized);
+        }
+        if let Some(auto_dl) = patch.java_auto_download {
+            match auto_dl {
+                Some(v) => {
+                    ensure_table(&mut doc, "java")["auto_download"] = toml_edit::value(v);
+                }
+                None => {
+                    if let Some(tbl) = doc.get_mut("java").and_then(Item::as_table_mut) {
+                        tbl.remove("auto_download");
+                    }
+                }
+            }
+        }
+        if let Some(mem) = patch.max_memory_mb {
+            match mem {
+                Some(mb) => {
+                    if mb < 256 {
+                        return Err(WmlError::Config(
+                            "max_memory_mb must be at least 256".into(),
+                        ));
+                    }
+                    doc["max_memory_mb"] = toml_edit::value(mb as i64);
+                }
+                None => {
+                    doc.remove("max_memory_mb");
+                }
+            }
+        }
+        if let Some(min_mem) = patch.min_memory_mb {
+            match min_mem {
+                Some(mb) => {
+                    if mb < 64 {
+                        return Err(WmlError::Config(
+                            "min_memory_mb must be at least 64".into(),
+                        ));
+                    }
+                    doc["min_memory_mb"] = toml_edit::value(mb as i64);
+                }
+                None => {
+                    doc.remove("min_memory_mb");
+                }
+            }
+        }
+        if let Some(jvm_args) = &patch.extra_jvm_args {
+            match jvm_args {
+                Some(args) => {
+                    let mut arr = toml_edit::Array::new();
+                    for a in args {
+                        arr.push(a.as_str());
+                    }
+                    doc["extra_jvm_args"] = Item::Value(Value::Array(arr));
+                }
+                None => {
+                    doc.remove("extra_jvm_args");
+                }
+            }
+        }
+        if let Some(iso) = patch.isolated {
+            doc["isolated"] = toml_edit::value(iso);
+        }
+        if let Some(w) = patch.window_width {
+            match w {
+                Some(px) => doc["window_width"] = toml_edit::value(px as i64),
+                None => {
+                    doc.remove("window_width");
+                }
+            }
+        }
+        if let Some(h) = patch.window_height {
+            match h {
+                Some(px) => doc["window_height"] = toml_edit::value(px as i64),
+                None => {
+                    doc.remove("window_height");
+                }
+            }
+        }
+        if let Some(fs) = patch.fullscreen {
+            match fs {
+                Some(v) => doc["fullscreen"] = toml_edit::value(v),
+                None => {
+                    doc.remove("fullscreen");
+                }
+            }
+        }
+
+        atomic_write_str(path, &doc.to_string())?;
+        Self::load_if_exists(path)?.ok_or_else(|| {
+            WmlError::Config(format!("Failed to reload '{}'", path.display()))
+        })
+    }
+}
+
+fn ensure_table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
+    if !doc.contains_table(name) {
+        doc[name] = Item::Table(Table::new());
+    }
+    doc[name].as_table_mut().expect("table ensured above")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_toml_preserves_comments_when_patched() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("instance.toml");
+        let global = Config::default();
+
+        let initial = InstanceConfig::from_global_template(&global, None, true);
+        initial.save_with_comments(&path, Language::Zh).expect("save");
+
+        let patched = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                java_selection: Some("21".into()),
+                max_memory_mb: Some(Some(6144)),
+                ..Default::default()
+            },
+            &global,
+            true,
+            Language::Zh,
+        )
+        .expect("patch");
+        assert_eq!(patched.java.selection, "21");
+        assert_eq!(patched.max_memory_mb, Some(6144));
+
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("# WML 实例配置文件 (instance.toml)"));
+        assert!(raw.contains("selection = \"21\""));
+        assert!(raw.contains("max_memory_mb = 6144"));
+    }
+}

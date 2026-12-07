@@ -1,36 +1,19 @@
-[package]
-name = "wml"
-version = "0.3.0"
+[workspace]
+resolver = "2"
+members = [
+    "crates/wml-core",
+    "crates/wml-cli",
+]
+default-members = [
+    "crates/wml-cli",
+    "crates/wml-core",
+]
+
+[workspace.package]
+version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Cross-platform command-line game launcher written in Rust"
 readme = "README.md"
-
-[dependencies]
-clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-thiserror = "2.0"
-tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "time", "sync", "signal"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "deflate"] }
-futures-util = "0.3"
-zip = { version = "2.2", default-features = false, features = ["deflate-miniz"] }
-flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
-tar = "0.4"
-sevenz-rust = { version = "0.6", default-features = false }
-sha1 = "0.10"
-sha2 = "0.10"
-directories = "5.0"
-chrono = { version = "0.4", features = ["serde"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-indicatif = "0.17"
-walkdir = "2.5"
-which = "7.0"
-regex = "1.11"
-
-[dev-dependencies]
-tempfile = "3.15"
 
 [profile.release]
 opt-level = "z"
