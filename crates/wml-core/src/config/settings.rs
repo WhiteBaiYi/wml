@@ -8,9 +8,52 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 use crate::config::atomic::atomic_write_str;
 use crate::error::{Result, WmlError};
-use crate::i18n::{Language, LanguageSetting};
+use crate::launch::{NativeLibMode, NativeLibsConfig};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// User-facing language preference persisted in `config.toml` (`auto`, `zh`, or `en`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguageSetting {
+    #[default]
+    Auto,
+    Zh,
+    En,
+}
+
+impl fmt::Display for LanguageSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Zh => write!(f, "zh"),
+            Self::En => write!(f, "en"),
+        }
+    }
+}
+
+impl FromStr for LanguageSetting {
+    type Err = WmlError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "zh" | "zh-cn" | "zh_cn" | "cn" | "chinese" => Ok(Self::Zh),
+            "en" | "en-us" | "en_us" | "english" => Ok(Self::En),
+            other => Err(WmlError::Config(format!(
+                "Invalid language '{other}': expected 'auto', 'zh', or 'en'"
+            ))),
+        }
+    }
+}
+
+/// Locale used solely when generating commented `config.toml` / `instance.toml` templates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentLocale {
+    #[default]
+    En,
+    Zh,
+}
 
 fn default_schema_version() -> u32 {
     CONFIG_SCHEMA_VERSION
@@ -128,6 +171,9 @@ pub struct Config {
     /// Default Java configuration template for all instances.
     #[serde(default)]
     pub java: JavaConfig,
+    /// Optional global defaults for system/custom LWJGL and OpenAL native libraries.
+    #[serde(default)]
+    pub native_libs: NativeLibsConfig,
     /// Legacy alias for `java.selection` when manually placed at top-level in TOML.
     #[serde(default, skip_serializing)]
     pub java_path: Option<PathBuf>,
@@ -151,6 +197,7 @@ impl Default for Config {
             fullscreen: false,
             msa_client_id: None,
             java: JavaConfig::default(),
+            native_libs: NativeLibsConfig::default(),
             java_path: None,
         }
     }
@@ -192,37 +239,31 @@ impl Config {
         }
     }
 
-    /// Renders a well-commented `config.toml` template in the requested UI language.
-    pub fn render_commented_toml(&self, lang: Language) -> String {
+    /// Renders a well-commented `config.toml` template in the requested locale.
+    pub fn render_commented_toml(&self, lang: CommentLocale) -> String {
         let mut cfg = self.clone();
         cfg.normalize();
 
         let data_dir_line = match &cfg.data_dir {
             Some(p) => format!("data_dir = {}", toml_quote(&p.display().to_string())),
             None => match lang {
-                Language::Zh => "# data_dir = \"\"  # 可选：自定义游戏数据存储根目录".into(),
-                Language::En => "# data_dir = \"\"  # Optional: custom game data storage directory".into(),
+                CommentLocale::Zh => "# data_dir = \"\"  # 可选：自定义游戏数据存储根目录".into(),
+                CommentLocale::En => "# data_dir = \"\"  # Optional: custom game data storage directory".into(),
             },
         };
         let window_w_line = match cfg.window_width {
             Some(w) => format!("window_width = {w}"),
-            None => match lang {
-                Language::Zh => "# window_width = 1280".into(),
-                Language::En => "# window_width = 1280".into(),
-            },
+            None => "# window_width = 1280".into(),
         };
         let window_h_line = match cfg.window_height {
             Some(h) => format!("window_height = {h}"),
-            None => match lang {
-                Language::Zh => "# window_height = 720".into(),
-                Language::En => "# window_height = 720".into(),
-            },
+            None => "# window_height = 720".into(),
         };
         let client_id_line = match &cfg.msa_client_id {
             Some(id) if !id.trim().is_empty() => format!("msa_client_id = {}", toml_quote(id)),
             _ => match lang {
-                Language::Zh => "# msa_client_id = \"\"  # 官方发行版已内置 Client ID，通常无需填写".into(),
-                Language::En => "# msa_client_id = \"\"  # Built into official releases; override only if needed".into(),
+                CommentLocale::Zh => "# msa_client_id = \"\"  # 官方发行版已内置 Client ID，通常无需填写".into(),
+                CommentLocale::En => "# msa_client_id = \"\"  # Built into official releases; override only if needed".into(),
             },
         };
         let extra_args_toml = {
@@ -231,7 +272,7 @@ impl Config {
         };
 
         match lang {
-            Language::Zh => format!(
+            CommentLocale::Zh => format!(
                 r#"# WML 主配置文件 (config.toml)
 # 可直接编辑本文件；使用 `wml cfg set` 修改时会自动保留你的注释与排版。
 schema_version = {schema_version}
@@ -291,7 +332,7 @@ auto_download = {java_auto_dl}
                 java_sel = toml_quote(&cfg.java.selection),
                 java_auto_dl = cfg.java.auto_download,
             ),
-            Language::En => format!(
+            CommentLocale::En => format!(
                 r#"# WML Primary Configuration (config.toml)
 # Feel free to edit this file directly; `wml cfg set` preserves your comments and formatting.
 schema_version = {schema_version}
@@ -354,8 +395,8 @@ auto_download = {java_auto_dl}
         }
     }
 
-    /// Writes a fresh commented `config.toml` atomically in the given language.
-    pub fn save_with_comments(&self, path: &Path, lang: Language) -> Result<()> {
+    /// Writes a fresh commented `config.toml` atomically in the given locale.
+    pub fn save_with_comments(&self, path: &Path, lang: CommentLocale) -> Result<()> {
         let rendered = self.render_commented_toml(lang);
         atomic_write_str(path, &rendered)
     }
@@ -365,7 +406,7 @@ auto_download = {java_auto_dl}
         path: &Path,
         key: &str,
         value: &str,
-        lang: Language,
+        lang: CommentLocale,
     ) -> Result<Self> {
         let mut cfg = Self::load(path)?;
         cfg.set_key(key, value)?;
@@ -416,6 +457,20 @@ auto_download = {java_auto_dl}
                 .unwrap_or_default()),
             "fullscreen" => Ok(self.fullscreen.to_string()),
             "msa_client_id" => Ok(self.msa_client_id.clone().unwrap_or_default()),
+            "native_libs.lwjgl" => Ok(self.native_libs.lwjgl.to_string()),
+            "native_libs.lwjgl_path" => Ok(self
+                .native_libs
+                .lwjgl_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()),
+            "native_libs.openal" => Ok(self.native_libs.openal.to_string()),
+            "native_libs.openal_path" => Ok(self
+                .native_libs
+                .openal_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()),
             other => Err(WmlError::Config(format!(
                 "Unknown config key '{other}'. Valid keys: {}",
                 Self::valid_keys().join(", ")
@@ -511,6 +566,28 @@ auto_download = {java_auto_dl}
                     Some(trimmed.to_string())
                 };
             }
+            "native_libs.lwjgl" => {
+                self.native_libs.lwjgl = <NativeLibMode as FromStr>::from_str(trimmed)?;
+            }
+            "native_libs.lwjgl_path" => {
+                self.native_libs.lwjgl_path =
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
+            }
+            "native_libs.openal" => {
+                self.native_libs.openal = <NativeLibMode as FromStr>::from_str(trimmed)?;
+            }
+            "native_libs.openal_path" => {
+                self.native_libs.openal_path =
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
+            }
             other => {
                 return Err(WmlError::Config(format!(
                     "Unknown config key '{other}'. Valid keys: {}",
@@ -538,6 +615,10 @@ auto_download = {java_auto_dl}
             "window_height",
             "fullscreen",
             "msa_client_id",
+            "native_libs.lwjgl",
+            "native_libs.lwjgl_path",
+            "native_libs.openal",
+            "native_libs.openal_path",
         ]
     }
 }
@@ -607,6 +688,36 @@ fn apply_key_to_toml_doc(doc: &mut DocumentMut, key: &str, cfg: &Config) {
                 doc.remove("msa_client_id");
             }
         },
+        "native_libs.lwjgl" => {
+            ensure_table(doc, "native_libs")["lwjgl"] =
+                toml_edit::value(cfg.native_libs.lwjgl.to_string());
+        }
+        "native_libs.lwjgl_path" => match &cfg.native_libs.lwjgl_path {
+            Some(p) => {
+                ensure_table(doc, "native_libs")["lwjgl_path"] =
+                    toml_edit::value(p.display().to_string());
+            }
+            None => {
+                if let Some(tbl) = doc.get_mut("native_libs").and_then(Item::as_table_mut) {
+                    tbl.remove("lwjgl_path");
+                }
+            }
+        },
+        "native_libs.openal" => {
+            ensure_table(doc, "native_libs")["openal"] =
+                toml_edit::value(cfg.native_libs.openal.to_string());
+        }
+        "native_libs.openal_path" => match &cfg.native_libs.openal_path {
+            Some(p) => {
+                ensure_table(doc, "native_libs")["openal_path"] =
+                    toml_edit::value(p.display().to_string());
+            }
+            None => {
+                if let Some(tbl) = doc.get_mut("native_libs").and_then(Item::as_table_mut) {
+                    tbl.remove("openal_path");
+                }
+            }
+        },
         _ => {}
     }
 }
@@ -664,11 +775,11 @@ auto_download = true
 "#;
         fs::write(&path, initial).expect("write");
 
-        let updated = Config::update_key_in_file(&path, "max_memory_mb", "4096", Language::Zh)
+        let updated = Config::update_key_in_file(&path, "max_memory_mb", "4096", CommentLocale::Zh)
             .expect("update ram");
         assert_eq!(updated.max_memory_mb, 4096);
 
-        let updated2 = Config::update_key_in_file(&path, "java.selection", "21", Language::Zh)
+        let updated2 = Config::update_key_in_file(&path, "java.selection", "21", CommentLocale::Zh)
             .expect("update java");
         assert_eq!(updated2.java.selection, "21");
 
@@ -683,13 +794,13 @@ auto_download = true
     #[test]
     fn renders_bilingual_commented_templates() {
         let cfg = Config::default();
-        let zh_doc = cfg.render_commented_toml(Language::Zh);
+        let zh_doc = cfg.render_commented_toml(CommentLocale::Zh);
         assert!(zh_doc.contains("WML 主配置文件"));
         assert!(zh_doc.contains("[java]"));
         let parsed_zh: Config = toml::from_str(&zh_doc).expect("valid zh toml");
         assert_eq!(parsed_zh.schema_version, 1);
 
-        let en_doc = cfg.render_commented_toml(Language::En);
+        let en_doc = cfg.render_commented_toml(CommentLocale::En);
         assert!(en_doc.contains("WML Primary Configuration"));
         assert!(en_doc.contains("[java]"));
         let parsed_en: Config = toml::from_str(&en_doc).expect("valid en toml");

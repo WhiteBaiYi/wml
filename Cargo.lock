@@ -3297,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "wml-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "clap",
@@ -3316,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "wml-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "chacha20poly1305",

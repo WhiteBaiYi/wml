@@ -6,16 +6,18 @@ use std::fs;
 use chrono::Utc;
 use tracing::{info, warn};
 
-use crate::config::{Config, InstanceConfig, JavaPreference, LauncherState, StoragePaths};
+use crate::config::{
+    CommentLocale, Config, InstanceConfig, JavaPreference, LauncherState, StoragePaths,
+};
 use crate::download::{Checksum, DownloadTask, Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
+use crate::events::{format_bytes, format_speed, params_from, EventSink, EventSinkExt};
 use crate::loader::fabric::{fetch_fabric_like_profile, list_fabric_like_versions};
 use crate::loader::forgelike::{install_forgelike, list_forge_versions, list_neoforge_versions};
 use crate::minecraft::{
     ensure_version_files, fetch_vanilla_metadata, validate_instance_name, InstallState, Instance,
     InstanceRegistry, LoaderKind, VersionMetadata,
 };
-use crate::events::{format_bytes, format_speed, EventSink, EventSinkExt, SpinnerGuard};
 
 pub use fabric::LoaderVersionSummary;
 
@@ -29,6 +31,7 @@ pub struct InstallRequest<'a> {
     pub java_override: Option<&'a str>,
     pub select_after: bool,
     pub force: bool,
+    pub comment_locale: CommentLocale,
 }
 
 /// Lists available loader versions for a specific Minecraft version.
@@ -70,24 +73,17 @@ pub async fn install_instance(
         crate::minecraft::instance::validate_alias(alias)?;
     }
 
-    let zh = crate::i18n::is_zh();
+    let total_steps = install_step_count(req.loader);
 
     // Step 1: Fetch vanilla manifest & version metadata
-    sink.next_step(crate::i18n::tr(
-        "Fetching Minecraft version manifest & metadata",
-        "获取 Minecraft 版本清单与元数据",
-    ));
-    let manifest_spin = SpinnerGuard::start(
-        sink,
-        if zh {
-            format!("正在解析 Minecraft {} ({})...", req.mc_version, mirror.source)
-        } else {
-            format!("Resolving Minecraft {} ({})...", req.mc_version, mirror.source)
-        },
+    sink.stage_with(
+        1,
+        total_steps,
+        "fetch_manifest",
+        params_from([("version", req.mc_version.to_string())]),
     );
-    let vanilla_res = fetch_vanilla_metadata(req.mc_version, downloader, mirror).await;
-    manifest_spin.finish();
-    let (resolved_mc_version, vanilla_meta) = vanilla_res?;
+    let (resolved_mc_version, vanilla_meta) =
+        fetch_vanilla_metadata(req.mc_version, downloader, mirror).await?;
 
     let default_name = match req.loader {
         LoaderKind::Vanilla => resolved_mc_version.clone(),
@@ -155,41 +151,19 @@ pub async fn install_instance(
     let pre_instance = registry.get(&registered.name)?.clone();
     registry.save(&paths.instances_file())?;
 
-    sink.ok(if zh {
+    sink.completed(
         if resuming_incomplete {
-            format!(
-                "已解析 Minecraft {} (需要 Java {}+，继续修复未完成实例 '{}' [ID: {}])",
-                resolved_mc_version,
-                vanilla_meta.required_java_major(),
-                pre_instance.name,
-                pre_instance.id
-            )
+            "instance_resumed"
         } else {
-            format!(
-                "已解析 Minecraft {} (需要 Java {}+，已预注册实例 '{}' [ID: {}])",
-                resolved_mc_version,
-                vanilla_meta.required_java_major(),
-                pre_instance.name,
-                pre_instance.id
-            )
-        }
-    } else if resuming_incomplete {
-        format!(
-            "Resolved Minecraft {} (Java {}+ required, resuming incomplete instance '{}' [ID: {}])",
-            resolved_mc_version,
-            vanilla_meta.required_java_major(),
-            pre_instance.name,
-            pre_instance.id
-        )
-    } else {
-        format!(
-            "Resolved Minecraft {} (Java {}+ required, pre-registered instance '{}' [ID: {}])",
-            resolved_mc_version,
-            vanilla_meta.required_java_major(),
-            pre_instance.name,
-            pre_instance.id
-        )
-    });
+            "instance_preregistered"
+        },
+        params_from([
+            ("version", resolved_mc_version.clone()),
+            ("java_major", vanilla_meta.required_java_major().to_string()),
+            ("instance", pre_instance.name.clone()),
+            ("id", pre_instance.id.to_string()),
+        ]),
+    );
 
     // Execute the filesystem & network installation stages. If anything fails, mark the
     // pre-registered instance as `Failed` in `instances.json` so it remains tracked and removable.
@@ -203,7 +177,7 @@ pub async fn install_instance(
         downloader,
         mirror,
         sink,
-        zh,
+        total_steps,
     )
     .await;
 
@@ -221,10 +195,7 @@ pub async fn install_instance(
     };
 
     // Final Step: Mark instance Ready, generate `instance.toml` from global `[java]` template, and persist metadata
-    sink.next_step(crate::i18n::tr(
-        "Finalizing instance configuration",
-        "写入实例配置与元数据",
-    ));
+    sink.stage(total_steps, total_steps, "finalize_instance");
     if let Ok(entry) = registry.get_mut(&instance_name) {
         entry.state = InstallState::Ready;
         entry.loader_version = resolved_loader_ver;
@@ -235,31 +206,28 @@ pub async fn install_instance(
     if !inst_cfg_path.exists() {
         let inst_cfg =
             InstanceConfig::from_global_template(config, req.java_override, req.isolated);
-        inst_cfg.save_with_comments(&inst_cfg_path, crate::i18n::current_language())?;
+        inst_cfg.save_with_comments(&inst_cfg_path, req.comment_locale)?;
     }
     registry.save(&paths.instances_file())?;
 
-    if req.select_after || state.selected_instance.is_none() {
+    let selected = if req.select_after || state.selected_instance.is_none() {
         state.selected_instance = Some(instance.name.clone());
         state.save(&paths.state_file())?;
-        sink.ok(if zh {
-            format!(
-                "已保存实例 '{}' (ID: {}) 并设为默认实例",
-                instance.name, instance.id
-            )
-        } else {
-            format!(
-                "Saved instance '{}' (ID: {}) and set as default",
-                instance.name, instance.id
-            )
-        });
+        true
     } else {
-        sink.ok(if zh {
-            format!("已保存实例 '{}' (ID: {})", instance.name, instance.id)
+        false
+    };
+    sink.finished(
+        if selected {
+            "instance_saved_default"
         } else {
-            format!("Saved instance '{}' (ID: {})", instance.name, instance.id)
-        });
-    }
+            "instance_saved"
+        },
+        params_from([
+            ("instance", instance.name.clone()),
+            ("id", instance.id.to_string()),
+        ]),
+    );
 
     info!(id = instance.id, instance = %instance.name, loader = %instance.loader, "installation complete");
     Ok(instance)
@@ -276,16 +244,13 @@ async fn execute_install_stages(
     downloader: &Downloader,
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
-    zh: bool,
+    total_steps: usize,
 ) -> Result<(Option<String>, VersionMetadata)> {
     let inst_dir = paths.version_dir(instance_name);
     fs::create_dir_all(&inst_dir).map_err(|e| WmlError::io_path(&inst_dir, e))?;
 
     // Step 2: Download vanilla client JAR (needed early for Forge/NeoForge processors)
-    sink.next_step(crate::i18n::tr(
-        "Downloading Minecraft client JAR",
-        "下载 Minecraft 客户端 JAR",
-    ));
+    sink.stage(2, total_steps, "download_client_jar");
     let client_jar = inst_dir.join(format!("{resolved_mc_version}.jar"));
     if let Some(client_dl) = vanilla_meta
         .downloads
@@ -309,89 +274,56 @@ async fn execute_install_stages(
                 sink,
             )
             .await?;
-        if stats.downloaded {
-            sink.ok(if zh {
-                format!(
-                    "已下载 {label} ({}, {})",
-                    format_bytes(stats.bytes),
-                    format_speed(stats.bytes, stats.elapsed)
-                )
+        sink.completed(
+            if stats.downloaded {
+                "file_downloaded"
             } else {
-                format!(
-                    "Downloaded {label} ({}, {})",
-                    format_bytes(stats.bytes),
-                    format_speed(stats.bytes, stats.elapsed)
-                )
-            });
-        } else {
-            sink.ok(if zh {
-                format!("复用已校验缓存 {label} ({})", format_bytes(stats.bytes))
-            } else {
-                format!(
-                    "Using verified cached {label} ({})",
-                    format_bytes(stats.bytes)
-                )
-            });
-        }
+                "file_cached"
+            },
+            params_from([
+                ("file", label),
+                ("bytes", format_bytes(stats.bytes)),
+                ("speed", format_speed(stats.bytes, stats.elapsed)),
+            ]),
+        );
     }
 
     // Optional Step 3: Install Mod Loader
     let (resolved_loader_ver, final_meta) = match req.loader {
         LoaderKind::Vanilla => (None, vanilla_meta),
         LoaderKind::Fabric | LoaderKind::Quilt => {
-            sink.next_step(if zh {
-                format!("安装 {} 加载器", req.loader)
-            } else {
-                format!("Installing {} loader", req.loader)
-            });
-            let spin = SpinnerGuard::start(
-                sink,
-                if zh {
-                    format!(
-                        "正在获取 Minecraft {} 的 {} 配置...",
-                        resolved_mc_version, req.loader
-                    )
-                } else {
-                    format!(
-                        "Fetching {} profile for Minecraft {}...",
-                        req.loader, resolved_mc_version
-                    )
-                },
+            sink.stage_with(
+                3,
+                total_steps,
+                "install_loader",
+                params_from([("loader", req.loader.to_string())]),
             );
-            let res = fetch_fabric_like_profile(
+            let (ver, child_meta) = fetch_fabric_like_profile(
                 req.loader,
                 resolved_mc_version,
                 req.loader_version,
                 downloader,
                 mirror,
             )
-            .await;
-            spin.finish();
-            let (ver, child_meta) = res?;
-            sink.ok(if zh {
-                format!(
-                    "已解析 {} {} ({} 个加载器依赖)",
-                    req.loader,
-                    ver,
-                    child_meta.libraries.len()
-                )
-            } else {
-                format!(
-                    "Resolved {} {} ({} loader libraries)",
-                    req.loader,
-                    ver,
-                    child_meta.libraries.len()
-                )
-            });
+            .await?;
+            sink.completed(
+                "loader_profile_resolved",
+                params_from([
+                    ("loader", req.loader.to_string()),
+                    ("version", ver.clone()),
+                    ("libraries", child_meta.libraries.len().to_string()),
+                ]),
+            );
             let merged = vanilla_meta.merge_child(&child_meta);
             (Some(ver), merged)
         }
         LoaderKind::Forge | LoaderKind::NeoForge => {
-            sink.next_step(if zh {
-                format!("安装 {} 加载器", req.loader)
-            } else {
-                format!("Installing {} loader", req.loader)
-            });
+            sink.stage_with(
+                3,
+                total_steps,
+                "install_loader",
+                params_from([("loader", req.loader.to_string())]),
+            );
             let java_pref = req
                 .java_override
                 .map(JavaPreference::parse)
@@ -449,5 +381,323 @@ pub fn install_step_count(loader: LoaderKind) -> usize {
     match loader {
         LoaderKind::Vanilla => 6,
         _ => 7,
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LoaderUpgradeCheck {
+    pub instance: String,
+    pub minecraft_version: String,
+    pub loader: LoaderKind,
+    pub current_version: Option<String>,
+    pub target_version: String,
+    pub target_stable: bool,
+    pub up_to_date: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LoaderUpgradeOutcome {
+    pub instance: String,
+    pub minecraft_version: String,
+    pub loader: LoaderKind,
+    pub previous_version: Option<String>,
+    pub new_version: String,
+    pub version_id: String,
+    pub changed: bool,
+}
+
+/// Checks whether a newer loader version is available for a modded instance without mutating files.
+pub async fn check_loader_upgrade(
+    instance: &Instance,
+    requested_version: Option<&str>,
+    downloader: &Downloader,
+    mirror: &MirrorConfig,
+) -> Result<LoaderUpgradeCheck> {
+    if instance.loader == LoaderKind::Vanilla {
+        return Err(WmlError::Config(format!(
+            "Instance '{}' is vanilla and has no mod loader to upgrade.",
+            instance.name
+        )));
+    }
+
+    let available =
+        list_loader_versions(instance.loader, &instance.minecraft_version, downloader, mirror)
+            .await?;
+    if available.is_empty() {
+        return Err(WmlError::Loader {
+            loader: instance.loader.to_string(),
+            message: format!(
+                "No {} versions available for Minecraft {}",
+                instance.loader, instance.minecraft_version
+            ),
+        });
+    }
+
+    let (target_version, target_stable) = if let Some(req) = requested_version {
+        let trimmed = req.trim();
+        let found = available.iter().find(|v| v.version == trimmed);
+        (trimmed.to_string(), found.map(|v| v.stable).unwrap_or(false))
+    } else {
+        let best = available
+            .iter()
+            .find(|v| v.stable)
+            .unwrap_or(&available[0]);
+        (best.version.clone(), best.stable)
+    };
+
+    let up_to_date = instance.loader_version.as_deref() == Some(target_version.as_str());
+    Ok(LoaderUpgradeCheck {
+        instance: instance.name.clone(),
+        minecraft_version: instance.minecraft_version.clone(),
+        loader: instance.loader,
+        current_version: instance.loader_version.clone(),
+        target_version,
+        target_stable,
+        up_to_date,
+    })
+}
+
+/// Upgrades a modded instance's loader version safely:
+/// backs up `version.json`, downloads missing libraries, rebuilds `version.json`,
+/// atomically updates `instances.json`, and rolls back `version.json` on any failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn upgrade_instance_loader(
+    instance_name: &str,
+    requested_version: Option<&str>,
+    paths: &StoragePaths,
+    config: &Config,
+    registry: &mut InstanceRegistry,
+    downloader: &Downloader,
+    mirror: &MirrorConfig,
+    sink: &dyn EventSink,
+) -> Result<LoaderUpgradeOutcome> {
+    let instance = registry.get(instance_name)?.clone();
+    let check = check_loader_upgrade(&instance, requested_version, downloader, mirror).await?;
+
+    if check.up_to_date {
+        return Ok(LoaderUpgradeOutcome {
+            instance: instance.name.clone(),
+            minecraft_version: instance.minecraft_version.clone(),
+            loader: instance.loader,
+            previous_version: instance.loader_version.clone(),
+            new_version: check.target_version,
+            version_id: instance.version_id.clone(),
+            changed: false,
+        });
+    }
+
+    let version_json_path = instance.version_json_path(paths);
+    let backup_path = instance.instance_dir(paths).join("version.json.bak");
+    let backup_bytes = backup_version_json(&version_json_path, &backup_path)?;
+
+    let upgrade_res: Result<(String, VersionMetadata)> = async {
+        sink.stage(1, 5, "fetch_manifest");
+        let (resolved_mc, vanilla_meta) =
+            fetch_vanilla_metadata(&instance.minecraft_version, downloader, mirror).await?;
+        let inst_dir = instance.instance_dir(paths);
+        fs::create_dir_all(&inst_dir).map_err(|e| WmlError::io_path(&inst_dir, e))?;
+        let client_jar = inst_dir.join(format!("{resolved_mc}.jar"));
+        if let Some(client_dl) = vanilla_meta
+            .downloads
+            .as_ref()
+            .and_then(|d| d.client.as_ref())
+        {
+            let primary = mirror.rewrite_mojang_url(&client_dl.url);
+            let mut urls = vec![primary.clone()];
+            if primary != client_dl.url {
+                urls.push(client_dl.url.clone());
+            }
+            downloader
+                .download_file(&DownloadTask {
+                    urls,
+                    dest: client_jar.clone(),
+                    checksum: client_dl.sha1.clone().map(Checksum::Sha1),
+                    label: format!("client-{resolved_mc}.jar"),
+                })
+                .await?;
+        }
+
+        sink.stage_with(
+            2,
+            5,
+            "upgrade_loader",
+            params_from([
+                ("loader", instance.loader.to_string()),
+                ("version", check.target_version.clone()),
+            ]),
+        );
+        let (resolved_ver, final_meta) = match instance.loader {
+            LoaderKind::Fabric | LoaderKind::Quilt => {
+                let (ver, child_meta) = fetch_fabric_like_profile(
+                    instance.loader,
+                    &resolved_mc,
+                    Some(&check.target_version),
+                    downloader,
+                    mirror,
+                )
+                .await?;
+                (ver, vanilla_meta.merge_child(&child_meta))
+            }
+            LoaderKind::Forge | LoaderKind::NeoForge => {
+                let inst_cfg =
+                    InstanceConfig::load_if_exists(&instance.instance_config_path(paths))?;
+                let java_pref = inst_cfg
+                    .as_ref()
+                    .map(|c| JavaPreference::parse(&c.java.selection))
+                    .filter(|p| !p.is_auto())
+                    .unwrap_or_else(|| JavaPreference::parse(&config.java.selection));
+                let req_component = vanilla_meta
+                    .java_version
+                    .as_ref()
+                    .map(|j| j.component.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let (ver, child_meta) = install_forgelike(
+                    instance.loader,
+                    &resolved_mc,
+                    Some(&check.target_version),
+                    &client_jar,
+                    vanilla_meta.required_java_major(),
+                    req_component,
+                    &java_pref,
+                    config.java.auto_download,
+                    paths,
+                    downloader,
+                    mirror,
+                    sink,
+                )
+                .await?;
+                (ver, vanilla_meta.merge_child(&child_meta))
+            }
+            LoaderKind::Vanilla => unreachable!("vanilla rejected earlier"),
+        };
+
+        let game_dir = instance.game_dir(paths, config.isolate_versions);
+        ensure_version_files(
+            &final_meta,
+            &resolved_mc,
+            &instance.name,
+            paths,
+            &game_dir,
+            downloader,
+            mirror,
+            sink,
+        )
+        .await?;
+
+        Ok((resolved_ver, final_meta))
+    }
+    .await;
+
+    match upgrade_res {
+        Ok((resolved_ver, final_meta)) => {
+            let _ = fs::remove_file(&backup_path);
+            let prev = instance.loader_version.clone();
+            if let Ok(entry) = registry.get_mut(&instance.name) {
+                entry.loader_version = Some(resolved_ver.clone());
+                entry.version_id = final_meta.id.clone();
+            }
+            registry.save(&paths.instances_file())?;
+            Ok(LoaderUpgradeOutcome {
+                instance: instance.name,
+                minecraft_version: instance.minecraft_version,
+                loader: instance.loader,
+                previous_version: prev,
+                new_version: resolved_ver,
+                version_id: final_meta.id,
+                changed: true,
+            })
+        }
+        Err(err) => {
+            restore_version_json_backup(&version_json_path, &backup_path, backup_bytes.as_deref());
+            Err(err)
+        }
+    }
+}
+
+/// Backs up an existing `version.json` to `version.json.bak` and returns its original bytes.
+pub fn backup_version_json(
+    version_json_path: &std::path::Path,
+    backup_path: &std::path::Path,
+) -> Result<Option<Vec<u8>>> {
+    if !version_json_path.is_file() {
+        return Ok(None);
+    }
+    let bytes =
+        fs::read(version_json_path).map_err(|e| WmlError::io_path(version_json_path, e))?;
+    crate::config::atomic_write_bytes(backup_path, &bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Restores `version.json` from its in-memory/file backup after a failed upgrade attempt.
+pub fn restore_version_json_backup(
+    version_json_path: &std::path::Path,
+    backup_path: &std::path::Path,
+    backup_bytes: Option<&[u8]>,
+) {
+    if let Some(bytes) = backup_bytes {
+        let _ = crate::config::atomic_write_bytes(version_json_path, bytes);
+    } else if backup_path.is_file() {
+        if let Ok(bytes) = fs::read(backup_path) {
+            let _ = crate::config::atomic_write_bytes(version_json_path, &bytes);
+        }
+    }
+    let _ = fs::remove_file(backup_path);
+}
+
+/// Runs an upgrade transaction against `version.json` with automatic rollback if `op` fails.
+pub fn run_version_json_transaction<F, T>(
+    version_json_path: &std::path::Path,
+    backup_path: &std::path::Path,
+    op: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    let backup = backup_version_json(version_json_path, backup_path)?;
+    match op() {
+        Ok(val) => {
+            let _ = fs::remove_file(backup_path);
+            Ok(val)
+        }
+        Err(err) => {
+            restore_version_json_backup(version_json_path, backup_path, backup.as_deref());
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_json_upgrade_rolls_back_on_failure_and_cleans_backup_on_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ver_path = tmp.path().join("version.json");
+        let bak_path = tmp.path().join("version.json.bak");
+        let original = r#"{"id":"fabric-loader-0.15.0-1.21.4","mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient"}"#;
+        fs::write(&ver_path, original).unwrap();
+
+        // Simulate partial overwrite followed by failure -> must restore original version.json
+        let failed: Result<()> = run_version_json_transaction(&ver_path, &bak_path, || {
+            fs::write(&ver_path, r#"{"id":"corrupted-partial"}"#).unwrap();
+            Err(WmlError::Loader {
+                loader: "fabric".into(),
+                message: "simulated download failure".into(),
+            })
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&ver_path).unwrap(), original);
+        assert!(!bak_path.exists());
+
+        // Simulate successful upgrade -> keeps new version.json and cleans .bak
+        let updated = r#"{"id":"fabric-loader-0.16.10-1.21.4"}"#;
+        run_version_json_transaction(&ver_path, &bak_path, || {
+            fs::write(&ver_path, updated).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&ver_path).unwrap(), updated);
+        assert!(!bak_path.exists());
     }
 }

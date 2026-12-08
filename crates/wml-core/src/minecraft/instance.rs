@@ -10,7 +10,7 @@ use tracing::info;
 use crate::config::{atomic_write_str, StoragePaths};
 use crate::download::{Checksum, DownloadTask, Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, EventSinkExt, SpinnerGuard};
+use crate::events::{params_from, EventSink, EventSinkExt};
 use crate::minecraft::assets::ensure_assets;
 use crate::minecraft::libraries::{extract_natives, resolve_libraries};
 use crate::minecraft::manifest::VersionManifest;
@@ -332,10 +332,8 @@ impl InstanceRegistry {
 }
 
 const RESERVED_COMMAND_NAMES: &[&str] = &[
-    "help", "init", "launch", "r", "run", "start", "install", "i", "add", "list", "ls", "l",
-    "versions", "ver", "v", "modpack", "mp", "pack", "alias", "al", "select", "use", "info",
-    "show", "remove", "rm", "del", "account", "acc", "auth", "config", "cfg", "logs", "log",
-    "java", "instance", "inst",
+    "inst", "i", "auth", "a", "cfg", "c", "java", "j", "log", "lg", "tools", "t", "help",
+    "default", "latest",
 ];
 
 pub fn is_reserved_alias_name(token: &str) -> bool {
@@ -470,67 +468,36 @@ pub async fn ensure_version_files(
             .await?;
     }
 
-    let zh = crate::i18n::is_zh();
-
     // Step: Resolve & download libraries for this OS/arch.
     let rule_ctx = RuleContext::current();
     let resolved = resolve_libraries(version, &paths.libraries_dir(), &rule_ctx, mirror)?;
-    sink.next_step(if zh {
-        format!("下载依赖库 ({} 个文件)", resolved.download_tasks.len())
-    } else {
-        format!(
-            "Downloading libraries ({} files)",
-            resolved.download_tasks.len()
-        )
-    });
+    sink.stage_with(
+        0,
+        0,
+        "download_libraries",
+        params_from([("count", resolved.download_tasks.len().to_string())]),
+    );
     info!(count = resolved.download_tasks.len(), "ensuring libraries");
     let lib_stats = downloader
-        .download_many(
-            crate::i18n::tr("Downloading libraries", "下载依赖库"),
-            resolved.download_tasks,
-            sink,
-        )
+        .download_many("download_libraries", resolved.download_tasks, sink)
         .await?;
-    sink.ok(lib_stats.format_summary(crate::i18n::tr("Libraries", "依赖库")));
+    sink.completed("batch_download", lib_stats.to_params("libraries"));
 
     // Step: Extract version-specific native shared libraries.
-    sink.next_step(crate::i18n::tr(
-        "Extracting native libraries",
-        "解压原生运行库 (natives)",
-    ));
+    sink.stage(0, 0, "extract_natives");
     let natives_dir = inst_dir.join("natives");
-    let spin = SpinnerGuard::start(
-        sink,
-        crate::i18n::tr(
-            "Unpacking native shared libraries...",
-            "正在解压原生动态库...",
-        ),
-    );
-    let extracted_res = extract_natives(&resolved.native_jars, &natives_dir);
-    spin.finish();
-    let extracted = extracted_res?;
+    let extracted = extract_natives(&resolved.native_jars, &natives_dir)?;
     info!(extracted, dir = %natives_dir.display(), "extracted native libraries");
-    if extracted > 0 {
-        sink.ok(if zh {
-            format!("已解压 {extracted} 个原生库文件至 {}", natives_dir.display())
-        } else {
-            format!(
-                "Extracted {extracted} native files to {}",
-                natives_dir.display()
-            )
-        });
-    } else {
-        sink.ok(crate::i18n::tr(
-            "No separate native binaries required on this platform",
-            "当前平台无需额外解压原生库文件",
-        ));
-    }
+    sink.completed(
+        "extracted_natives",
+        params_from([
+            ("count", extracted.to_string()),
+            ("path", natives_dir.display().to_string()),
+        ]),
+    );
 
     // Step: Download assets + handle legacy/pre-1.6 virtual/resources mapping.
-    sink.next_step(crate::i18n::tr(
-        "Downloading game assets",
-        "下载游戏资源文件 (assets)",
-    ));
+    sink.stage(0, 0, "download_assets");
     ensure_assets(version, paths, game_dir, downloader, mirror, sink).await?;
 
     Ok(())

@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 use crate::config::atomic::atomic_write_str;
-use crate::config::{Config, InstanceOverrides, JavaPreference};
+use crate::config::{CommentLocale, Config, InstanceOverrides, JavaPreference};
 use crate::error::{Result, WmlError};
-use crate::i18n::Language;
+use crate::launch::{InstanceNativeLibsConfig, NativeLibOverride};
 
 pub const INSTANCE_CONFIG_SCHEMA_VERSION: u32 = 1;
 
@@ -41,10 +41,87 @@ impl Default for InstanceJavaConfig {
     }
 }
 
+/// Minecraft 1.20+ Quick Play configuration stored under `[quick_play]` in `instance.toml`.
+///
+/// At most ONE target (`qpWorld`, `qpServerAddress`, or `qpRealmsID`) may be active at once.
+/// `qpServerAddress` is also supported on pre-1.20 Minecraft versions via `--server` / `--port`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct QuickPlayConfig {
+    #[serde(
+        rename = "qpLogFile",
+        alias = "qp_log_file",
+        alias = "log_file",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qp_log_file: Option<String>,
+    #[serde(
+        rename = "qpWorld",
+        alias = "qp_world",
+        alias = "world",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qp_world: Option<String>,
+    #[serde(
+        rename = "qpServerAddress",
+        alias = "qp_server_address",
+        alias = "server",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qp_server_address: Option<String>,
+    #[serde(
+        rename = "qpRealmsID",
+        alias = "qp_realms_id",
+        alias = "realms",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qp_realms_id: Option<String>,
+}
+
+impl QuickPlayConfig {
+    pub fn is_empty(&self) -> bool {
+        self.qp_log_file.is_none()
+            && self.qp_world.is_none()
+            && self.qp_server_address.is_none()
+            && self.qp_realms_id.is_none()
+    }
+
+    /// Validates that at most one Quick Play target (`qpWorld`, `qpServerAddress`, `qpRealmsID`) is configured.
+    pub fn validate(&self) -> Result<()> {
+        let count = usize::from(
+            self.qp_world
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+        ) + usize::from(
+            self.qp_server_address
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+        ) + usize::from(
+            self.qp_realms_id
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+        );
+        if count > 1 {
+            return Err(WmlError::Config(
+                "Invalid Quick Play configuration: only one of qpWorld, qpServerAddress, or qpRealmsID may be set."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Per-instance configuration file stored at `versions/<instance>/instance.toml`.
 ///
 /// Generated automatically from the global `config.toml` `[java]` template when creating
-/// an instance, and directly editable by users or via `wml instance set`.
+/// an instance, and directly editable by users or via `wml inst edit`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InstanceConfig {
@@ -66,6 +143,10 @@ pub struct InstanceConfig {
     pub window_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fullscreen: Option<bool>,
+    #[serde(default, skip_serializing_if = "InstanceNativeLibsConfig::is_empty")]
+    pub native_libs: InstanceNativeLibsConfig,
+    #[serde(default, skip_serializing_if = "QuickPlayConfig::is_empty")]
+    pub quick_play: QuickPlayConfig,
 }
 
 impl Default for InstanceConfig {
@@ -80,8 +161,30 @@ impl Default for InstanceConfig {
             window_width: None,
             window_height: None,
             fullscreen: None,
+            native_libs: InstanceNativeLibsConfig::default(),
+            quick_play: QuickPlayConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct NativeLibsPatch {
+    pub lwjgl: Option<NativeLibOverride>,
+    pub openal: Option<NativeLibOverride>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct QuickPlayPatch {
+    /// `Some(Some(v))` sets `qpLogFile`; `Some(None)` clears it; `None` leaves unchanged.
+    pub qp_log_file: Option<Option<String>>,
+    /// `Some(Some(v))` sets `qpWorld` and clears other targets; `Some(None)` clears it.
+    pub qp_world: Option<Option<String>>,
+    /// `Some(Some(v))` sets `qpServerAddress` and clears other targets; `Some(None)` clears it.
+    pub qp_server_address: Option<Option<String>>,
+    /// `Some(Some(v))` sets `qpRealmsID` and clears other targets; `Some(None)` clears it.
+    pub qp_realms_id: Option<Option<String>>,
+    /// When true, clears all Quick Play settings.
+    pub clear_all: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -95,6 +198,8 @@ pub struct InstanceConfigPatch {
     pub window_width: Option<Option<u32>>,
     pub window_height: Option<Option<u32>>,
     pub fullscreen: Option<Option<bool>>,
+    pub native_libs: Option<NativeLibsPatch>,
+    pub quick_play: Option<QuickPlayPatch>,
 }
 
 impl InstanceConfig {
@@ -126,6 +231,8 @@ impl InstanceConfig {
             window_width: None,
             window_height: None,
             fullscreen: None,
+            native_libs: InstanceNativeLibsConfig::default(),
+            quick_play: QuickPlayConfig::default(),
         }
     }
 
@@ -161,15 +268,17 @@ impl InstanceConfig {
             window_width: self.window_width,
             window_height: self.window_height,
             fullscreen: self.fullscreen,
+            native_libs: self.native_libs.clone(),
+            quick_play: self.quick_play.clone(),
         }
     }
 
-    pub fn render_commented_toml(&self, lang: Language) -> String {
+    pub fn render_commented_toml(&self, lang: CommentLocale) -> String {
         let mem_line = match self.max_memory_mb {
             Some(mb) => format!("max_memory_mb = {mb}"),
             None => match lang {
-                Language::Zh => "# max_memory_mb = 4096  # 可选：覆盖全局最大堆内存（MiB）".into(),
-                Language::En => "# max_memory_mb = 4096  # Optional: override global max heap (MiB)".into(),
+                CommentLocale::Zh => "# max_memory_mb = 4096  # 可选：覆盖全局最大堆内存（MiB）".into(),
+                CommentLocale::En => "# max_memory_mb = 4096  # Optional: override global max heap (MiB)".into(),
             },
         };
         let isolated_line = match self.isolated {
@@ -179,14 +288,14 @@ impl InstanceConfig {
         let auto_dl_line = match self.java.auto_download {
             Some(v) => format!("auto_download = {v}"),
             None => match lang {
-                Language::Zh => "# auto_download = true  # 留空则继承主配置 config.toml 中的设置".into(),
-                Language::En => "# auto_download = true  # Leave commented to inherit global config.toml".into(),
+                CommentLocale::Zh => "# auto_download = true  # 留空则继承主配置 config.toml 中的设置".into(),
+                CommentLocale::En => "# auto_download = true  # Leave commented to inherit global config.toml".into(),
             },
         };
         let sel_quoted = Value::from(self.java.selection.as_str()).to_string();
 
         match lang {
-            Language::Zh => format!(
+            CommentLocale::Zh => format!(
                 r#"# WML 实例配置文件 (instance.toml)
 # 新建实例时自动基于主配置 config.toml 的默认模板生成，可直接手动编辑。
 schema_version = {schema_version}
@@ -207,9 +316,9 @@ selection = {sel_quoted}
 "#,
                 schema_version = INSTANCE_CONFIG_SCHEMA_VERSION,
             ),
-            Language::En => format!(
+            CommentLocale::En => format!(
                 r#"# WML Instance Configuration (instance.toml)
-# Generated from the default template in config.toml; edit freely or use `wml instance set`.
+# Generated from the default template in config.toml; edit freely or use `wml inst set`.
 schema_version = {schema_version}
 
 # Isolate game files inside this instance directory
@@ -231,7 +340,7 @@ selection = {sel_quoted}
         }
     }
 
-    pub fn save_with_comments(&self, path: &Path, lang: Language) -> Result<()> {
+    pub fn save_with_comments(&self, path: &Path, lang: CommentLocale) -> Result<()> {
         atomic_write_str(path, &self.render_commented_toml(lang))
     }
 
@@ -241,7 +350,7 @@ selection = {sel_quoted}
         patch: &InstanceConfigPatch,
         global: &Config,
         default_isolated: bool,
-        lang: Language,
+        lang: CommentLocale,
     ) -> Result<Self> {
         let base = Self::load_if_exists(path)?
             .unwrap_or_else(|| Self::from_global_template(global, None, default_isolated));
@@ -352,6 +461,141 @@ selection = {sel_quoted}
                 }
             }
         }
+        if let Some(libs_patch) = &patch.native_libs {
+            if let Some(lwjgl_ovr) = &libs_patch.lwjgl {
+                match lwjgl_ovr {
+                    NativeLibOverride::Inherit => {
+                        if let Some(tbl) = doc.get_mut("native_libs").and_then(Item::as_table_mut) {
+                            tbl.remove("lwjgl");
+                            tbl.remove("lwjgl_path");
+                        }
+                    }
+                    NativeLibOverride::Bundled => {
+                        let tbl = ensure_table(&mut doc, "native_libs");
+                        tbl["lwjgl"] = toml_edit::value("bundled");
+                        tbl.remove("lwjgl_path");
+                    }
+                    NativeLibOverride::System => {
+                        let tbl = ensure_table(&mut doc, "native_libs");
+                        tbl["lwjgl"] = toml_edit::value("system");
+                        tbl.remove("lwjgl_path");
+                    }
+                    NativeLibOverride::Custom(p) => {
+                        let tbl = ensure_table(&mut doc, "native_libs");
+                        tbl["lwjgl"] = toml_edit::value("custom");
+                        tbl["lwjgl_path"] = toml_edit::value(p.display().to_string());
+                    }
+                }
+            }
+            if let Some(openal_ovr) = &libs_patch.openal {
+                match openal_ovr {
+                    NativeLibOverride::Inherit => {
+                        if let Some(tbl) = doc.get_mut("native_libs").and_then(Item::as_table_mut) {
+                            tbl.remove("openal");
+                            tbl.remove("openal_path");
+                        }
+                    }
+                    NativeLibOverride::Bundled => {
+                        let tbl = ensure_table(&mut doc, "native_libs");
+                        tbl["openal"] = toml_edit::value("bundled");
+                        tbl.remove("openal_path");
+                    }
+                    NativeLibOverride::System => {
+                        let tbl = ensure_table(&mut doc, "native_libs");
+                        tbl["openal"] = toml_edit::value("system");
+                        tbl.remove("openal_path");
+                    }
+                    NativeLibOverride::Custom(p) => {
+                        let tbl = ensure_table(&mut doc, "native_libs");
+                        tbl["openal"] = toml_edit::value("custom");
+                        tbl["openal_path"] = toml_edit::value(p.display().to_string());
+                    }
+                }
+            }
+            remove_table_if_empty(&mut doc, "native_libs");
+        }
+        if let Some(qp_patch) = &patch.quick_play {
+            let set_targets = usize::from(matches!(qp_patch.qp_world, Some(Some(_))))
+                + usize::from(matches!(qp_patch.qp_server_address, Some(Some(_))))
+                + usize::from(matches!(qp_patch.qp_realms_id, Some(Some(_))));
+            if set_targets > 1 {
+                return Err(WmlError::Config(
+                    "Quick Play allows only one of qpWorld, qpServerAddress, or qpRealmsID at a time."
+                        .into(),
+                ));
+            }
+            if qp_patch.clear_all {
+                doc.remove("quick_play");
+            } else {
+                if let Some(log_opt) = &qp_patch.qp_log_file {
+                    match log_opt {
+                        Some(v) => {
+                            ensure_table(&mut doc, "quick_play")["qpLogFile"] =
+                                toml_edit::value(v.trim());
+                        }
+                        None => {
+                            if let Some(tbl) =
+                                doc.get_mut("quick_play").and_then(Item::as_table_mut)
+                            {
+                                tbl.remove("qpLogFile");
+                            }
+                        }
+                    }
+                }
+                if let Some(world_opt) = &qp_patch.qp_world {
+                    match world_opt {
+                        Some(v) => {
+                            let tbl = ensure_table(&mut doc, "quick_play");
+                            tbl["qpWorld"] = toml_edit::value(v.trim());
+                            tbl.remove("qpServerAddress");
+                            tbl.remove("qpRealmsID");
+                        }
+                        None => {
+                            if let Some(tbl) =
+                                doc.get_mut("quick_play").and_then(Item::as_table_mut)
+                            {
+                                tbl.remove("qpWorld");
+                            }
+                        }
+                    }
+                }
+                if let Some(server_opt) = &qp_patch.qp_server_address {
+                    match server_opt {
+                        Some(v) => {
+                            let tbl = ensure_table(&mut doc, "quick_play");
+                            tbl["qpServerAddress"] = toml_edit::value(v.trim());
+                            tbl.remove("qpWorld");
+                            tbl.remove("qpRealmsID");
+                        }
+                        None => {
+                            if let Some(tbl) =
+                                doc.get_mut("quick_play").and_then(Item::as_table_mut)
+                            {
+                                tbl.remove("qpServerAddress");
+                            }
+                        }
+                    }
+                }
+                if let Some(realms_opt) = &qp_patch.qp_realms_id {
+                    match realms_opt {
+                        Some(v) => {
+                            let tbl = ensure_table(&mut doc, "quick_play");
+                            tbl["qpRealmsID"] = toml_edit::value(v.trim());
+                            tbl.remove("qpWorld");
+                            tbl.remove("qpServerAddress");
+                        }
+                        None => {
+                            if let Some(tbl) =
+                                doc.get_mut("quick_play").and_then(Item::as_table_mut)
+                            {
+                                tbl.remove("qpRealmsID");
+                            }
+                        }
+                    }
+                }
+                remove_table_if_empty(&mut doc, "quick_play");
+            }
+        }
 
         atomic_write_str(path, &doc.to_string())?;
         Self::load_if_exists(path)?.ok_or_else(|| {
@@ -367,6 +611,17 @@ fn ensure_table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
     doc[name].as_table_mut().expect("table ensured above")
 }
 
+fn remove_table_if_empty(doc: &mut DocumentMut, name: &str) {
+    let is_empty = doc
+        .get(name)
+        .and_then(Item::as_table)
+        .map(|t| t.is_empty())
+        .unwrap_or(false);
+    if is_empty {
+        doc.remove(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,7 +633,7 @@ mod tests {
         let global = Config::default();
 
         let initial = InstanceConfig::from_global_template(&global, None, true);
-        initial.save_with_comments(&path, Language::Zh).expect("save");
+        initial.save_with_comments(&path, CommentLocale::Zh).expect("save");
 
         let patched = InstanceConfig::patch_file(
             &path,
@@ -389,7 +644,7 @@ mod tests {
             },
             &global,
             true,
-            Language::Zh,
+            CommentLocale::Zh,
         )
         .expect("patch");
         assert_eq!(patched.java.selection, "21");
@@ -399,5 +654,127 @@ mod tests {
         assert!(raw.contains("# WML 实例配置文件 (instance.toml)"));
         assert!(raw.contains("selection = \"21\""));
         assert!(raw.contains("max_memory_mb = 6144"));
+    }
+
+    #[test]
+    fn patches_native_libs_and_quick_play_preserving_comments_and_enforcing_exclusivity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("instance.toml");
+        let global = Config::default();
+
+        let initial = InstanceConfig::from_global_template(&global, None, true);
+        initial.save_with_comments(&path, CommentLocale::En).expect("save");
+
+        let custom_dir = tmp.path().join("custom-lwjgl");
+        let custom_al = tmp.path().join("OpenAL32.dll");
+
+        // Patch [native_libs]
+        let cfg1 = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                native_libs: Some(NativeLibsPatch {
+                    lwjgl: Some(NativeLibOverride::Custom(custom_dir.clone())),
+                    openal: Some(NativeLibOverride::Custom(custom_al.clone())),
+                }),
+                ..Default::default()
+            },
+            &global,
+            true,
+            CommentLocale::En,
+        )
+        .expect("patch libs");
+        assert_eq!(
+            cfg1.native_libs.lwjgl,
+            Some(crate::launch::NativeLibMode::Custom)
+        );
+        assert_eq!(cfg1.native_libs.lwjgl_path, Some(custom_dir));
+        assert_eq!(
+            cfg1.native_libs.openal,
+            Some(crate::launch::NativeLibMode::Custom)
+        );
+        assert_eq!(cfg1.native_libs.openal_path, Some(custom_al));
+
+        // Patch [quick_play] with world + log file
+        let cfg2 = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                quick_play: Some(QuickPlayPatch {
+                    qp_log_file: Some(Some("quickplay.json".into())),
+                    qp_world: Some(Some("MySurvival".into())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &global,
+            true,
+            CommentLocale::En,
+        )
+        .expect("patch qp world");
+        assert_eq!(cfg2.quick_play.qp_log_file.as_deref(), Some("quickplay.json"));
+        assert_eq!(cfg2.quick_play.qp_world.as_deref(), Some("MySurvival"));
+        assert!(cfg2.quick_play.qp_server_address.is_none());
+
+        // Setting server automatically replaces world (mutual exclusion)
+        let cfg3 = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                quick_play: Some(QuickPlayPatch {
+                    qp_server_address: Some(Some("mc.example.com:25565".into())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &global,
+            true,
+            CommentLocale::En,
+        )
+        .expect("patch qp server");
+        assert!(cfg3.quick_play.qp_world.is_none());
+        assert_eq!(
+            cfg3.quick_play.qp_server_address.as_deref(),
+            Some("mc.example.com:25565")
+        );
+        assert_eq!(cfg3.quick_play.qp_log_file.as_deref(), Some("quickplay.json"));
+
+        // Setting two targets in the same patch must fail
+        let bad = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                quick_play: Some(QuickPlayPatch {
+                    qp_world: Some(Some("WorldA".into())),
+                    qp_realms_id: Some(Some("12345".into())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &global,
+            true,
+            CommentLocale::En,
+        );
+        assert!(bad.is_err());
+
+        // Original comments must remain intact
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("# WML Instance Configuration (instance.toml)"));
+        assert!(raw.contains("[native_libs]"));
+        assert!(raw.contains("[quick_play]"));
+        assert!(raw.contains("qpServerAddress = \"mc.example.com:25565\""));
+
+        // Inherit clears [native_libs] cleanly
+        let cfg4 = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                native_libs: Some(NativeLibsPatch {
+                    lwjgl: Some(NativeLibOverride::Inherit),
+                    openal: Some(NativeLibOverride::Inherit),
+                }),
+                ..Default::default()
+            },
+            &global,
+            true,
+            CommentLocale::En,
+        )
+        .expect("inherit libs");
+        assert!(cfg4.native_libs.is_empty());
     }
 }

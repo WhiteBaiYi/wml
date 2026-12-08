@@ -9,7 +9,7 @@ use serde_json::json;
 use tracing::{debug, info};
 
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, ProgressEvent};
+use crate::events::{CoreEvent, EventSink};
 
 pub use store::{AccountStore, AccountSummary, CredentialBackend, SaveAccountOutcome};
 
@@ -22,9 +22,6 @@ const MC_LOGIN_XBOX_URL: &str = "https://api.minecraftservices.com/authenticatio
 const MC_ENTITLEMENTS_URL: &str = "https://api.minecraftservices.com/entitlements/mcstore";
 const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
 const OAUTH_SCOPE: &str = "XboxLive.signin offline_access";
-
-/// Mojang-approved official Microsoft OAuth2 Client ID for WML.
-pub const DEFAULT_MSA_CLIENT_ID: &str = "1bdfb886-67ad-4ba2-9650-04cdb480985e";
 
 /// Authenticated player account verified via Microsoft OAuth2, Xbox Live, XSTS,
 /// Minecraft Services entitlements, and official profile lookup.
@@ -65,11 +62,23 @@ impl Account {
     }
 }
 
-/// Resolves the Azure Application (Client) ID from runtime env, config override,
-/// compile-time `WML_MSA_CLIENT_ID`, or the built-in Mojang-approved official Client ID.
+/// Resolves the Azure Application (Client) ID strictly in priority order:
+/// `WML_MSA_CLIENT_ID` runtime env > `config.toml` `msa_client_id` > compile-time `option_env!("WML_MSA_CLIENT_ID")`.
 pub fn resolve_client_id(
     config_client_id: Option<&str>,
     env_client_id: Option<&str>,
+) -> Result<String> {
+    resolve_client_id_with_compiled(
+        config_client_id,
+        env_client_id,
+        option_env!("WML_MSA_CLIENT_ID"),
+    )
+}
+
+fn resolve_client_id_with_compiled(
+    config_client_id: Option<&str>,
+    env_client_id: Option<&str>,
+    compiled_client_id: Option<&str>,
 ) -> Result<String> {
     if let Some(id) = env_client_id {
         let trimmed = id.trim();
@@ -83,13 +92,13 @@ pub fn resolve_client_id(
             return Ok(trimmed.to_string());
         }
     }
-    if let Some(compiled) = option_env!("WML_MSA_CLIENT_ID") {
+    if let Some(compiled) = compiled_client_id {
         let trimmed = compiled.trim();
         if !trimmed.is_empty() {
             return Ok(trimmed.to_string());
         }
     }
-    Ok(DEFAULT_MSA_CLIENT_ID.to_string())
+    Err(WmlError::ClientIdMissing)
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,7 +192,6 @@ fn build_auth_client() -> Result<Client> {
 /// Minecraft Services authentication, and mandatory Java Edition ownership verification.
 pub async fn login_microsoft_device_code(client_id: &str, sink: &dyn EventSink) -> Result<Account> {
     let client = build_auth_client()?;
-    let zh = crate::i18n::is_zh();
 
     let dc_resp = client
         .post(DEVICE_CODE_URL)
@@ -208,7 +216,7 @@ pub async fn login_microsoft_device_code(client_id: &str, sink: &dyn EventSink) 
         .await
         .map_err(|e| WmlError::Account(format!("Failed to parse device code response: {e}")))?;
 
-    sink.emit(ProgressEvent::DeviceCodePrompt {
+    sink.emit(CoreEvent::DeviceCodePrompt {
         verification_uri: dc.verification_uri,
         user_code: dc.user_code,
     });
@@ -218,11 +226,9 @@ pub async fn login_microsoft_device_code(client_id: &str, sink: &dyn EventSink) 
 
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Err(WmlError::Account(if zh {
-                "登录超时：设备验证码已过期，请重新运行 `wml acc login`。".into()
-            } else {
-                "Sign-in timed out: device code expired. Please run `wml acc login` again.".into()
-            }));
+            return Err(WmlError::Account(
+                "Sign-in timed out: device code expired. Please run `wml auth login` again.".into(),
+            ));
         }
 
         tokio::time::sleep(Duration::from_secs(poll_secs)).await;
@@ -260,11 +266,9 @@ pub async fn login_microsoft_device_code(client_id: &str, sink: &dyn EventSink) 
                 return Err(WmlError::Cancelled);
             }
             Some("expired_token") => {
-                return Err(WmlError::Account(if zh {
-                    "设备验证码已过期，请重新登录。".into()
-                } else {
-                    "Device code expired; please sign in again.".into()
-                }));
+                return Err(WmlError::Account(
+                    "Device code expired; please sign in again.".into(),
+                ));
             }
             Some(err_code) => {
                 let desc = tok.error_description.unwrap_or_default();
@@ -505,28 +509,19 @@ pub fn verify_entitlements_payload(raw_json: &str) -> Result<bool> {
 }
 
 pub fn map_xsts_error(x_err: u64, fallback_msg: &str) -> String {
-    let zh = crate::i18n::is_zh();
     match x_err {
-        2148916233 => if zh {
-            "该 Microsoft 账号尚未创建 Xbox 档案，请先登录 xbox.com 创建 Xbox 档案后再重试。".into()
-        } else {
-            "This Microsoft account does not have an Xbox profile yet. Create one at xbox.com first.".into()
-        },
-        2148916235 => if zh {
-            "当前地区不支持 Xbox Live 服务。".into()
-        } else {
-            "Xbox Live is not available in this account's region.".into()
-        },
-        2148916236 | 2148916237 => if zh {
-            "该账号需要完成实名/成人年龄验证。".into()
-        } else {
+        2148916233 => {
+            "This Microsoft account does not have an Xbox profile yet. Create one at xbox.com first."
+                .into()
+        }
+        2148916235 => "Xbox Live is not available in this account's region.".into(),
+        2148916236 | 2148916237 => {
             "This account requires adult verification on the Xbox website.".into()
-        },
-        2148916238 => if zh {
-            "该账号为未成年人账号，需由家庭组管理员在 Microsoft 家庭安全设置中授权后方可登录。".into()
-        } else {
-            "This is a child account and must be added to a Microsoft Family group by an adult.".into()
-        },
+        }
+        2148916238 => {
+            "This is a child account and must be added to a Microsoft Family group by an adult."
+                .into()
+        }
         _ => format!("XSTS authentication error ({x_err}): {fallback_msg}"),
     }
 }
@@ -548,19 +543,39 @@ mod tests {
     }
 
     #[test]
-    fn resolves_builtin_official_client_id_with_overrides() {
+    fn resolves_client_id_with_strict_priority_and_no_hardcoded_fallback() {
+        // 1. Runtime env > config.toml > compile-time env
         assert_eq!(
-            resolve_client_id(None, None).expect("default"),
-            DEFAULT_MSA_CLIENT_ID
-        );
-        assert_eq!(
-            resolve_client_id(Some("cfg-id"), None).expect("cfg"),
-            "cfg-id"
-        );
-        assert_eq!(
-            resolve_client_id(Some("cfg-id"), Some("env-id")).expect("env"),
+            resolve_client_id_with_compiled(Some("cfg-id"), Some("env-id"), Some("compiled-id"))
+                .expect("env wins"),
             "env-id"
         );
+        // 2. Blank env falls through to config.toml
+        assert_eq!(
+            resolve_client_id_with_compiled(Some("cfg-id"), Some("   "), Some("compiled-id"))
+                .expect("cfg wins"),
+            "cfg-id"
+        );
+        // 3. Missing/blank config falls through to compile-time env
+        assert_eq!(
+            resolve_client_id_with_compiled(None, None, Some("compiled-id"))
+                .expect("compiled wins"),
+            "compiled-id"
+        );
+        assert_eq!(
+            resolve_client_id_with_compiled(Some(""), Some(""), Some("compiled-id"))
+                .expect("compiled wins over empty"),
+            "compiled-id"
+        );
+        // 4. All unset returns ClientIdMissing (no hardcoded UUID)
+        assert!(matches!(
+            resolve_client_id_with_compiled(None, None, None),
+            Err(WmlError::ClientIdMissing)
+        ));
+        assert!(matches!(
+            resolve_client_id_with_compiled(Some(" "), Some(""), Some(" ")),
+            Err(WmlError::ClientIdMissing)
+        ));
     }
 
     #[test]

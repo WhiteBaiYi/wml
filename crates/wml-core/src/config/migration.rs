@@ -6,9 +6,11 @@ use tracing::info;
 
 use crate::auth::{Account, AccountStore, CredentialBackend};
 use crate::config::atomic::atomic_write_str;
-use crate::config::{Config, DownloadSource, JavaConfig, LauncherState, StoragePaths};
+use crate::config::{
+    CommentLocale, Config, DownloadSource, JavaConfig, LanguageSetting, LauncherState, StoragePaths,
+};
 use crate::error::{Result, WmlError};
-use crate::i18n::{resolve_language, LanguageSetting};
+use crate::protocol::CoreNotice;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -38,7 +40,7 @@ pub struct MigrationReport {
     pub migrated_accounts: usize,
     pub discarded_unverified_accounts: usize,
     pub credential_backend: Option<CredentialBackend>,
-    pub fallback_notice: Option<String>,
+    pub fallback_notice: Option<CoreNotice>,
 }
 
 /// Detects a legacy v0.3 `config.json` when `config.toml` does not exist yet,
@@ -47,8 +49,7 @@ pub struct MigrationReport {
 pub fn migrate_legacy_config_if_needed(
     base_paths: &StoragePaths,
     account_store: &AccountStore,
-    cli_lang: Option<LanguageSetting>,
-    env_lang: Option<LanguageSetting>,
+    locale: CommentLocale,
 ) -> Result<Option<MigrationReport>> {
     let legacy_path = base_paths.legacy_config_file();
     let toml_path = base_paths.config_file();
@@ -101,8 +102,6 @@ pub fn migrate_legacy_config_if_needed(
     };
     config.normalize();
 
-    let effective_lang = resolve_language(cli_lang, env_lang, config.language);
-
     // 1. Parse and filter verified official accounts (discarding any legacy unverified/offline entries)
     let mut verified_accounts = Vec::new();
     let mut discarded = 0usize;
@@ -150,7 +149,7 @@ pub fn migrate_legacy_config_if_needed(
     state.save(&resolved_paths.state_file())?;
 
     // 4. Write commented config.toml atomically
-    config.save_with_comments(&toml_path, effective_lang)?;
+    config.save_with_comments(&toml_path, locale)?;
 
     // 5. CRITICAL SECURITY STEP: remove plaintext credentials from the legacy location.
     // Write a token-free sanitized backup (`config.json.migrated`) and delete `config.json`
@@ -231,7 +230,7 @@ mod tests {
         paths.secrets_dir = secrets_dir.clone();
         let store = AccountStore::encrypted_file_only(secrets_dir);
 
-        let report = migrate_legacy_config_if_needed(&paths, &store, None, None)
+        let report = migrate_legacy_config_if_needed(&paths, &store, CommentLocale::En)
             .expect("migrate")
             .expect("should migrate");
         assert_eq!(report.migrated_accounts, 1);

@@ -13,7 +13,7 @@ use zip::ZipArchive;
 use crate::config::{JavaPreference, StoragePaths};
 use crate::download::{sha1_hex_sync, DownloadTask, Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
-use crate::events::{format_bytes, format_speed, EventSink, EventSinkExt, SpinnerGuard};
+use crate::events::{format_bytes, format_speed, params_from, EventSink, EventSinkExt};
 use crate::launch::{resolve_java_smart, JavaResolveRequest};
 use crate::loader::fabric::LoaderVersionSummary;
 use crate::minecraft::libraries::{resolve_libraries, MavenCoordinate};
@@ -134,13 +134,9 @@ pub async fn list_neoforge_versions(
     }
 
     let expected_prefix = mc_to_neoforge_prefix(mc_version).ok_or_else(|| {
-        WmlError::Config(if crate::i18n::is_zh() {
-            format!("NeoForge 仅支持 Minecraft 1.20.1+ 或 26.1+（当前输入：'{mc_version}'）")
-        } else {
-            format!(
-                "NeoForge is only available for Minecraft 1.20.1+ or 26.1+ (got '{mc_version}')"
-            )
-        })
+        WmlError::Config(format!(
+            "NeoForge is only available for Minecraft 1.20.1+ or 26.1+ (got '{mc_version}')"
+        ))
     })?;
 
     let resp: NeoForgeVersionsResp = downloader
@@ -215,22 +211,18 @@ pub async fn install_forgelike(
     let chosen_ver = match loader_version {
         Some(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => {
-            let spin = SpinnerGuard::start(
-                sink,
-                format!("Resolving latest {kind} version for Minecraft {mc_version}..."),
-            );
-            let versions_res = match kind {
-                LoaderKind::Forge => list_forge_versions(mc_version, downloader, mirror).await,
+            let versions = match kind {
+                LoaderKind::Forge => list_forge_versions(mc_version, downloader, mirror).await?,
                 LoaderKind::NeoForge => {
-                    list_neoforge_versions(mc_version, downloader, mirror).await
+                    list_neoforge_versions(mc_version, downloader, mirror).await?
                 }
-                other => Err(WmlError::Loader {
-                    loader: other.to_string(),
-                    message: "not a Forge-like loader".into(),
-                }),
+                other => {
+                    return Err(WmlError::Loader {
+                        loader: other.to_string(),
+                        message: "not a Forge-like loader".into(),
+                    })
+                }
             };
-            spin.finish();
-            let versions = versions_res?;
             versions
                 .iter()
                 .find(|v| v.stable)
@@ -243,7 +235,13 @@ pub async fn install_forgelike(
         }
     };
 
-    sink.detail(format!("Selected {kind} version {chosen_ver}"));
+    sink.notice_info(
+        "loader_version_selected",
+        params_from([
+            ("loader", kind.to_string()),
+            ("version", chosen_ver.clone()),
+        ]),
+    );
 
     let (installer_filename, installer_urls) =
         build_installer_urls(kind, mc_version, &chosen_ver, mirror);
@@ -267,27 +265,22 @@ pub async fn install_forgelike(
             loader: kind.to_string(),
             message: format!("failed to download {kind} {chosen_ver} installer: {e}"),
         })?;
-    if dl_stats.downloaded {
-        sink.ok(format!(
-            "Downloaded {installer_filename} ({}, {})",
-            format_bytes(dl_stats.bytes),
-            format_speed(dl_stats.bytes, dl_stats.elapsed)
-        ));
-    } else {
-        sink.ok(format!(
-            "Using cached {installer_filename} ({})",
-            format_bytes(dl_stats.bytes)
-        ));
-    }
+    sink.completed(
+        if dl_stats.downloaded {
+            "file_downloaded"
+        } else {
+            "file_cached"
+        },
+        params_from([
+            ("file", installer_filename.clone()),
+            ("bytes", format_bytes(dl_stats.bytes)),
+            ("speed", format_speed(dl_stats.bytes, dl_stats.elapsed)),
+        ]),
+    );
 
     // Open installer JAR and read install_profile.json + optional version.json
-    let extract_spin = SpinnerGuard::start(
-        sink,
-        "Unpacking installer metadata and bundled libraries...",
-    );
-    let meta_res = extract_installer_metadata(&installer_path, &paths.libraries_dir(), kind);
-    extract_spin.finish();
-    let (profile, maybe_version_json) = meta_res?;
+    let (profile, maybe_version_json) =
+        extract_installer_metadata(&installer_path, &paths.libraries_dir(), kind)?;
 
     // Legacy pre-1.13 Forge format (`install` + `versionInfo` inside install_profile.json)
     if let (Some(legacy_install), Some(version_info)) = (profile.install, profile.version_info) {
@@ -295,7 +288,10 @@ pub async fn install_forgelike(
         let target = paths.libraries_dir().join(coord.relative_path());
         extract_single_zip_entry(&installer_path, &legacy_install.file_path, &target)?;
         info!(loader = %kind, version = %chosen_ver, "installed legacy Forge universal JAR");
-        sink.ok(format!("Installed legacy {kind} universal JAR"));
+        sink.completed(
+            "legacy_forge_installed",
+            params_from([("loader", kind.to_string())]),
+        );
         return Ok((chosen_ver, version_info));
     }
 
@@ -314,9 +310,9 @@ pub async fn install_forgelike(
         let rule_ctx = RuleContext::current();
         let resolved = resolve_libraries(&dummy, &paths.libraries_dir(), &rule_ctx, mirror)?;
         let tool_stats = downloader
-            .download_many("Downloading loader tools", resolved.download_tasks, sink)
+            .download_many("download_loader_tools", resolved.download_tasks, sink)
             .await?;
-        sink.ok(tool_stats.format_summary("Installer tools"));
+        sink.completed("batch_download", tool_stats.to_params("loader_tools"));
     }
 
     // Run client-side processors (required for 1.13+ Forge and all NeoForge)
@@ -372,19 +368,23 @@ pub async fn install_forgelike(
                 skipped += 1;
                 continue;
             }
-            let spin = SpinnerGuard::start(
-                sink,
-                format!("Running processor [{}/{total_procs}]: {short_jar}...", idx + 1),
+            sink.stage_with(
+                idx + 1,
+                total_procs,
+                "run_loader_processor",
+                params_from([("processor", short_jar.to_string())]),
             );
-            let res = run_processor(proc, &data_map, &paths.libraries_dir(), &java.path, kind).await;
-            spin.finish();
-            res?;
+            run_processor(proc, &data_map, &paths.libraries_dir(), &java.path, kind).await?;
             executed += 1;
         }
-        sink.ok(format!(
-            "Processors complete: {executed} ran, {skipped} cached (Java {})",
-            java.raw_version
-        ));
+        sink.completed(
+            "loader_processors_done",
+            params_from([
+                ("executed", executed.to_string()),
+                ("skipped", skipped.to_string()),
+                ("java", java.raw_version.clone()),
+            ]),
+        );
     }
 
     Ok((chosen_ver, version_meta))

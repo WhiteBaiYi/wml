@@ -1,4 +1,6 @@
 mod cli;
+mod i18n;
+mod render;
 mod ui;
 
 use std::env;
@@ -10,22 +12,23 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use tracing::error;
 
-use crate::cli::args::Commands;
+use crate::cli::args::{CfgCommands, Commands};
 use crate::cli::{
     contextual_help_command, current_raw_args, dispatch, parse_dir_from_raw_args,
     parse_lang_from_raw_args, render_command_help, resolve_subcommand_from_args, run_init_wizard,
     should_auto_run_init_wizard, suggest_similar_command, AppContext, Cli,
 };
+use crate::i18n::{is_zh, resolve_language, set_language};
+use crate::render::{emit_core_error, render_notice};
 use wml_core::auth::AccountStore;
-use wml_core::config::{
-    migrate_legacy_config_if_needed, Config, EnvOverrides, GlobalCliOverrides, LauncherState,
-    ResolvedConfig, StoragePaths,
+use wml_core::cfg::{
+    migrate_legacy_config_if_needed, CommentLocale, Config, EnvOverrides, GlobalCliOverrides,
+    LanguageSetting, LauncherState, ResolvedConfig, StoragePaths,
 };
 use wml_core::error::WmlError;
-use wml_core::i18n::{is_zh, resolve_language, set_language, LanguageSetting};
-use wml_core::logging::bundle::{create_error_bundle, BundleInput};
-use wml_core::logging::init_logging;
-use wml_core::minecraft::InstanceRegistry;
+use wml_core::inst::InstanceRegistry;
+use wml_core::log::bundle::{create_error_bundle, BundleInput};
+use wml_core::log::init_logging;
 
 fn capture_env_overrides() -> EnvOverrides {
     EnvOverrides {
@@ -56,7 +59,7 @@ async fn main() -> ExitCode {
     let raw_args = current_raw_args();
     let env_overrides = capture_env_overrides();
 
-    // Initialize active language early so `--help` and CLI parse error hints are localized.
+    // Initialize active CLI language early so `--help` and CLI parse error hints are localized.
     let pre_lang = parse_lang_from_raw_args(&raw_args);
     let pre_dir = parse_dir_from_raw_args(&raw_args);
     let pre_cfg_lang = StoragePaths::resolve(pre_dir.as_deref())
@@ -95,18 +98,19 @@ async fn main() -> ExitCode {
     };
 
     let cli_lang: Option<LanguageSetting> = cli.lang.map(Into::into);
+    let no_color = cli.no_color || env_overrides.no_color;
     let global_cli = GlobalCliOverrides {
         lang: cli_lang,
         dir: cli.dir.clone(),
         quiet: cli.quiet,
         verbose: cli.verbose,
-        no_color: cli.no_color,
+        no_color,
     };
 
     let base_paths = match StoragePaths::resolve(cli.dir.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            report_error(&e, cli.json);
+            report_error(&e, cli.json, no_color);
             return ExitCode::from(e.exit_code() as u8);
         }
     };
@@ -121,35 +125,29 @@ async fn main() -> ExitCode {
     );
     let accounts = AccountStore::new(base_paths.secrets_dir.clone(), prefer_keyring);
 
-    // Check before migration whether this is a brand-new unconfigured install.
     let had_config_toml = base_paths.config_file().exists();
     let had_legacy_json = base_paths.legacy_config_file().exists();
 
-    // Seamlessly migrate legacy v0.3 `config.json` -> `config.toml` + `state.json` + encrypted secrets
-    // and scrub plaintext tokens from the legacy file once verified.
-    let migration_report = match migrate_legacy_config_if_needed(
-        &base_paths,
-        &accounts,
-        cli_lang,
-        env_overrides.lang,
-    ) {
-        Ok(report) => report,
-        Err(e) => {
-            report_error(&e, cli.json);
-            return ExitCode::from(e.exit_code() as u8);
-        }
-    };
+    let pre_comment_locale: CommentLocale = crate::i18n::current_language().into();
+    let migration_report =
+        match migrate_legacy_config_if_needed(&base_paths, &accounts, pre_comment_locale) {
+            Ok(report) => report,
+            Err(e) => {
+                report_error(&e, cli.json, no_color);
+                return ExitCode::from(e.exit_code() as u8);
+            }
+        };
 
     let config = match Config::load(&base_paths.config_file()) {
         Ok(c) => c,
         Err(e) => {
-            report_error(&e, cli.json);
+            report_error(&e, cli.json, no_color);
             return ExitCode::from(e.exit_code() as u8);
         }
     };
 
     let resolved = ResolvedConfig::resolve(&global_cli, &env_overrides, &config);
-    set_language(resolved.language);
+    set_language(resolve_language(cli_lang, env_overrides.lang, config.language));
 
     if let Some(report) = &migration_report {
         if !cli.json && !cli.quiet {
@@ -165,7 +163,7 @@ async fn main() -> ExitCode {
                 );
             }
             if let Some(notice) = &report.fallback_notice {
-                eprintln!("! {notice}");
+                eprintln!("! {}", render_notice(notice));
             }
         }
     }
@@ -173,15 +171,16 @@ async fn main() -> ExitCode {
     let paths = match base_paths.with_data_dir_override(config.data_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            report_error(&e, cli.json);
+            report_error(&e, cli.json, no_color);
             return ExitCode::from(e.exit_code() as u8);
         }
     };
 
-    let log_session = match init_logging(&paths.logs_dir, cli.verbose, cli.quiet, cli.no_color) {
+    let log_session =
+        match init_logging(&paths.logs_dir, cli.verbose, cli.quiet || cli.json, no_color) {
         Ok(s) => s,
         Err(e) => {
-            report_error(&e, cli.json);
+            report_error(&e, cli.json, no_color);
             return ExitCode::from(e.exit_code() as u8);
         }
     };
@@ -189,7 +188,7 @@ async fn main() -> ExitCode {
     let state = match LauncherState::load(&paths.state_file()) {
         Ok(s) => s,
         Err(e) => {
-            report_error(&e, cli.json);
+            report_error(&e, cli.json, no_color);
             return ExitCode::from(e.exit_code() as u8);
         }
     };
@@ -197,13 +196,18 @@ async fn main() -> ExitCode {
     let registry = match InstanceRegistry::load(&paths.instances_file()) {
         Ok(r) => r,
         Err(e) => {
-            report_error(&e, cli.json);
+            report_error(&e, cli.json, no_color);
             return ExitCode::from(e.exit_code() as u8);
         }
     };
 
     let json_mode = cli.json;
-    let is_explicit_init = matches!(cli.command, Some(Commands::Init { .. }));
+    let is_explicit_init = matches!(
+        cli.command,
+        Some(Commands::Cfg {
+            action: CfgCommands::Init { .. }
+        })
+    );
 
     let mut ctx = AppContext {
         paths,
@@ -216,7 +220,7 @@ async fn main() -> ExitCode {
         log_session,
         json: json_mode,
         quiet: cli.quiet,
-        no_color: cli.no_color,
+        no_color,
     };
 
     // First-run interactive setup wizard when no config exists in an interactive terminal.
@@ -229,7 +233,7 @@ async fn main() -> ExitCode {
     ) {
         if let Err(err) = run_init_wizard(&mut ctx, false).await {
             if !matches!(err, WmlError::Cancelled) {
-                report_error(&err, json_mode);
+                report_error(&err, json_mode, no_color);
                 return ExitCode::from(err.exit_code() as u8);
             }
         }
@@ -258,15 +262,13 @@ async fn main() -> ExitCode {
             }
         }
 
-        report_error(&err, json_mode);
+        report_error(&err, json_mode, no_color);
         return ExitCode::from(err.exit_code() as u8);
     }
 
     ExitCode::SUCCESS
 }
 
-/// Extracts the primary error reason from a clap parse error, stripping noisy usage/trailer lines
-/// so we can display our own crisp `hint: Run '<cmd> --help'`.
 fn clean_clap_error(err: &clap::Error) -> String {
     let rendered = err.render().to_string();
     let mut lines = Vec::new();
@@ -286,49 +288,27 @@ fn clean_clap_error(err: &clap::Error) -> String {
     }
 }
 
-/// Only auto-package diagnostic `.zip` bundles for unexpected runtime/integrity failures.
-/// Obvious user-input, validation, version-not-found, or network-unreachable errors should not
-/// spam log bundles (users can always run `wml log export` manually, and game crashes auto-bundle).
 fn should_auto_bundle(err: &WmlError) -> bool {
     matches!(err, WmlError::ChecksumMismatch { .. } | WmlError::Launch(_))
 }
 
-fn error_hint(err: &WmlError) -> Option<String> {
-    if let WmlError::InstanceNotFound { name } = err {
-        if let Some(cmd) = suggest_similar_command(name) {
-            return Some(if is_zh() {
-                format!("你是不是想输入命令 `wml {cmd}`？运行 `wml {cmd} --help` 或 `wml --help` 查看用法，或运行 `wml ls` 查看已安装实例。")
+fn report_error(err: &WmlError, json_mode: bool, no_color: bool) {
+    let suggestion = if let WmlError::InstanceNotFound { name } = err {
+        suggest_similar_command(name).map(|cmd| {
+            if is_zh() {
+                format!(
+                    "你是不是想输入模块 `wml {cmd}`？运行 `wml {cmd} -h` 或 `wml -h` 查看用法，或运行 `wml i ls` 查看已安装实例。"
+                )
             } else {
-                format!("Did you mean command `wml {cmd}`? Run `wml {cmd} --help` or `wml --help` for usage, or `wml ls` to list installed instances.")
-            });
-        }
-    }
-    err.hint()
-}
-
-fn report_error(err: &WmlError, json_mode: bool) {
-    let hint = error_hint(err);
-    if json_mode {
-        let payload = serde_json::json!({
-            "error": err.to_string(),
-            "hint": hint,
-            "exit_code": err.exit_code(),
-        });
-        if let Ok(s) = serde_json::to_string_pretty(&payload) {
-            eprintln!("{s}");
-            return;
-        }
-    }
-
-    if is_zh() {
-        eprintln!("错误: {err}");
-        if let Some(hint) = hint {
-            eprintln!("提示: {hint}");
-        }
+                format!(
+                    "Did you mean module `wml {cmd}`? Run `wml {cmd} -h` or `wml -h` for usage, or `wml i ls` to list installed instances."
+                )
+            }
+        })
     } else {
-        eprintln!("error: {err}");
-        if let Some(hint) = hint {
-            eprintln!("hint: {hint}");
-        }
-    }
+        None
+    };
+
+    let core_err = err.to_core_error();
+    emit_core_error(&core_err, suggestion.as_deref(), json_mode, no_color);
 }

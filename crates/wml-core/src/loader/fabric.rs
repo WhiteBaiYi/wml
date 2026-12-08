@@ -16,7 +16,7 @@ struct FabricLoaderInfo {
     stable: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct LoaderVersionSummary {
     pub version: String,
     pub stable: bool,

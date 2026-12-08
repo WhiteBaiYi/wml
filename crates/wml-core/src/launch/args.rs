@@ -5,6 +5,9 @@ use crate::auth::Account;
 use crate::config::{DownloadSource, LaunchConfig, StoragePaths};
 use crate::download::MirrorConfig;
 use crate::error::{Result, WmlError};
+use crate::launch::native_libs::{
+    apply_custom_lwjgl_classpath, resolve_native_libs, ResolvedNativeLibs,
+};
 use crate::minecraft::libraries::resolve_libraries;
 use crate::minecraft::version::{ArgumentEntry, VersionMetadata};
 use crate::minecraft::{Instance, RuleContext};
@@ -15,6 +18,8 @@ pub struct LaunchPlan {
     pub main_class: String,
     pub game_args: Vec<String>,
     pub working_dir: PathBuf,
+    pub native_libs: ResolvedNativeLibs,
+    pub replaced_lwjgl_jars: Vec<PathBuf>,
 }
 
 impl LaunchPlan {
@@ -61,12 +66,50 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
         opts.paths.data_dir.clone()
     };
 
+    let qp = &opts.launch_config.quick_play;
+    qp.validate()?;
+    let qp_log = qp.qp_log_file.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let qp_world = qp.qp_world.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let qp_server = qp
+        .qp_server_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let qp_realms = qp
+        .qp_realms_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let supports_quick_play =
+        version_supports_quick_play(opts.version, &opts.instance.minecraft_version);
+    if !supports_quick_play && (qp_world.is_some() || qp_realms.is_some()) {
+        return Err(WmlError::Config(format!(
+            "Minecraft {} does not support Quick Play worlds or Realms (requires 1.20+; qpServerAddress works on pre-1.20 too).",
+            opts.instance.minecraft_version
+        )));
+    }
+
+    let resolved_native_libs = resolve_native_libs(&opts.launch_config.native_libs)?;
+
     let has_custom_res =
         opts.launch_config.window_width.is_some() && opts.launch_config.window_height.is_some();
     let rule_ctx = RuleContext::current()
         .with_feature("is_demo_user", false)
         .with_feature("has_custom_resolution", has_custom_res)
-        .with_feature("has_quick_plays_support", false);
+        .with_feature("has_quick_plays_support", supports_quick_play && qp_log.is_some())
+        .with_feature(
+            "is_quick_play_singleplayer",
+            supports_quick_play && qp_world.is_some(),
+        )
+        .with_feature(
+            "is_quick_play_multiplayer",
+            supports_quick_play && qp_server.is_some(),
+        )
+        .with_feature(
+            "is_quick_play_realms",
+            supports_quick_play && qp_realms.is_some(),
+        );
 
     let mirror = MirrorConfig::new(DownloadSource::Official);
     let resolved_libs = resolve_libraries(
@@ -76,8 +119,12 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
         &mirror,
     )?;
 
-    // Build classpath with OS-native separator via std::env::join_paths.
-    let mut cp_entries: Vec<PathBuf> = resolved_libs.classpath_jars;
+    // Build classpath with OS-native separator via std::env::join_paths, replacing `org.lwjgl:*`
+    // JARs when custom/system LWJGL provides replacement JARs.
+    let (mut cp_entries, replaced_lwjgl_jars) = apply_custom_lwjgl_classpath(
+        resolved_libs.classpath_jars,
+        &resolved_native_libs.custom_lwjgl_jars,
+    );
     let client_jar = opts.instance.client_jar_path(opts.paths);
     if client_jar.is_file() && !cp_entries.contains(&client_jar) {
         cp_entries.push(client_jar);
@@ -148,6 +195,18 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
     if let Some(h) = opts.launch_config.window_height {
         vars.insert("resolution_height", h.to_string());
     }
+    if let Some(log_path) = qp_log {
+        vars.insert("quickPlayPath", log_path.to_string());
+    }
+    if let Some(world) = qp_world {
+        vars.insert("quickPlaySingleplayer", world.to_string());
+    }
+    if let Some(server) = qp_server {
+        vars.insert("quickPlayMultiplayer", server.to_string());
+    }
+    if let Some(realms) = qp_realms {
+        vars.insert("quickPlayRealms", realms.to_string());
+    }
 
     // 1. JVM arguments
     let max_mem = opts.launch_config.max_memory_mb;
@@ -173,6 +232,17 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
 
     // User extra JVM args
     jvm_args.extend(opts.launch_config.extra_jvm_args.iter().cloned());
+
+    // System / Custom LWJGL & OpenAL native library JVM properties
+    if let Some(lwjgl_dir) = &resolved_native_libs.lwjgl_library_path {
+        jvm_args.push(format!("-Dorg.lwjgl.librarypath={}", lwjgl_dir.display()));
+    }
+    if let Some(openal_lib) = &resolved_native_libs.openal_lib_path {
+        jvm_args.push(format!(
+            "-Dorg.lwjgl.openal.libname={}",
+            openal_lib.display()
+        ));
+    }
 
     let mut has_manifest_jvm_args = false;
     if let Some(args) = &opts.version.arguments {
@@ -218,12 +288,130 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
         game_args.push("--fullscreen".to_string());
     }
 
+    // Quick Play fallback injection:
+    // - On 1.20+, inject `--quickPlay*` if the loader's version.json omitted Mojang's conditional rules.
+    // - On pre-1.20, map `qpServerAddress` to `--server <host> --port <port>`.
+    if supports_quick_play {
+        if let Some(log_path) = qp_log {
+            if !game_args.iter().any(|a| a == "--quickPlayPath") {
+                game_args.push("--quickPlayPath".to_string());
+                game_args.push(log_path.to_string());
+            }
+        }
+        if let Some(world) = qp_world {
+            if !game_args.iter().any(|a| a == "--quickPlaySingleplayer") {
+                game_args.push("--quickPlaySingleplayer".to_string());
+                game_args.push(world.to_string());
+            }
+        }
+        if let Some(server) = qp_server {
+            if !game_args.iter().any(|a| a == "--quickPlayMultiplayer") {
+                game_args.push("--quickPlayMultiplayer".to_string());
+                game_args.push(server.to_string());
+            }
+        }
+        if let Some(realms) = qp_realms {
+            if !game_args.iter().any(|a| a == "--quickPlayRealms") {
+                game_args.push("--quickPlayRealms".to_string());
+                game_args.push(realms.to_string());
+            }
+        }
+    } else if let Some(server) = qp_server {
+        let (host, port) = parse_server_host_port(server);
+        if !game_args.iter().any(|a| a == "--server") {
+            game_args.push("--server".to_string());
+            game_args.push(host);
+            game_args.push("--port".to_string());
+            game_args.push(port.to_string());
+        }
+    }
+
     Ok(LaunchPlan {
         jvm_args,
         main_class,
         game_args,
         working_dir: game_dir,
+        native_libs: resolved_native_libs,
+        replaced_lwjgl_jars,
     })
+}
+
+/// Checks whether a version supports Minecraft 1.20+ Quick Play arguments.
+pub fn version_supports_quick_play(version: &VersionMetadata, mc_version: &str) -> bool {
+    if let Some(args) = &version.arguments {
+        for entry in &args.game {
+            if let ArgumentEntry::Conditional { rules, .. } = entry {
+                for rule in rules {
+                    if let Some(features) = &rule.features {
+                        if features.keys().any(|k| k.contains("quick_play")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    is_mc_version_at_least_1_20(mc_version)
+}
+
+fn is_mc_version_at_least_1_20(mc_version: &str) -> bool {
+    let trimmed = mc_version.trim();
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if let Some(first) = parts.first().and_then(|s| s.parse::<u32>().ok()) {
+        if first >= 26 {
+            return true;
+        }
+        if first > 1 {
+            return true;
+        }
+        if first == 1 {
+            if let Some(minor) = parts
+                .get(1)
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                return minor >= 20;
+            }
+        }
+    }
+    // Snapshot IDs like `23w14a`..`25w...` (>= 23w14a introduced Quick Play in 1.20)
+    if let Some((yr_s, rest)) = trimmed.split_once('w') {
+        if let Ok(yr) = yr_s.parse::<u32>() {
+            if yr > 23 {
+                return true;
+            }
+            if yr == 23 {
+                let wk: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(w) = wk.parse::<u32>() {
+                    return w >= 14;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Splits `host[:port]` (including bracketed IPv6 `[::1]:25565`) for pre-1.20 `--server`/`--port`.
+pub fn parse_server_host_port(addr: &str) -> (String, u16) {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if let Some(port_str) = after.strip_prefix(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    return (host.to_string(), port);
+                }
+            }
+            return (host.to_string(), 25565);
+        }
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                return (host.to_string(), port);
+            }
+        }
+    }
+    (trimmed.to_string(), 25565)
 }
 
 fn evaluate_entries(entries: &[ArgumentEntry], ctx: &RuleContext) -> Vec<String> {
@@ -406,5 +594,184 @@ mod tests {
             account: &unverified,
         });
         assert!(matches!(err, Err(WmlError::AuthenticationRequired)));
+    }
+
+    #[test]
+    fn injects_custom_lwjgl_openal_and_quick_play_1_20_and_pre_1_20() {
+        use crate::config::{InstanceOverrides, QuickPlayConfig};
+        use crate::launch::{InstanceNativeLibsConfig, NativeLibMode};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StoragePaths::resolve(Some(tmp.path())).expect("paths");
+        let cfg = Config::default();
+        let acc = verified_test_account("Alex");
+
+        let custom_lwjgl_dir = tmp.path().join("my-lwjgl");
+        std::fs::create_dir_all(&custom_lwjgl_dir).unwrap();
+        let custom_lwjgl_jar = custom_lwjgl_dir.join("lwjgl-3.3.6.jar");
+        std::fs::write(&custom_lwjgl_jar, b"jar").unwrap();
+        let custom_openal = tmp.path().join("libopenal.so.1");
+        std::fs::write(&custom_openal, b"openal").unwrap();
+
+        let inst_1_21 = Instance {
+            id: 1,
+            name: "modern".into(),
+            aliases: Vec::new(),
+            state: InstallState::Ready,
+            minecraft_version: "1.21.4".into(),
+            loader: LoaderKind::Vanilla,
+            loader_version: None,
+            version_id: "1.21.4".into(),
+            isolated: true,
+            created_at: Utc::now(),
+            last_played: None,
+            java: None,
+            java_path: None,
+            max_memory_mb: None,
+        };
+        let ver_1_21: VersionMetadata = serde_json::from_str(
+            r#"{
+                "id": "1.21.4",
+                "mainClass": "net.minecraft.client.main.Main",
+                "arguments": {
+                    "jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"],
+                    "game": [
+                        "--username", "${auth_player_name}",
+                        { "rules": [{ "action": "allow", "features": { "has_quick_plays_support": true } }], "value": ["--quickPlayPath", "${quickPlayPath}"] },
+                        { "rules": [{ "action": "allow", "features": { "is_quick_play_singleplayer": true } }], "value": ["--quickPlaySingleplayer", "${quickPlaySingleplayer}"] },
+                        { "rules": [{ "action": "allow", "features": { "is_quick_play_multiplayer": true } }], "value": ["--quickPlayMultiplayer", "${quickPlayMultiplayer}"] },
+                        { "rules": [{ "action": "allow", "features": { "is_quick_play_realms": true } }], "value": ["--quickPlayRealms", "${quickPlayRealms}"] }
+                    ]
+                },
+                "libraries": [
+                    { "name": "org.lwjgl:lwjgl:3.3.3" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let overrides = InstanceOverrides {
+            native_libs: InstanceNativeLibsConfig {
+                lwjgl: Some(NativeLibMode::Custom),
+                lwjgl_path: Some(custom_lwjgl_dir.clone()),
+                openal: Some(NativeLibMode::Custom),
+                openal_path: Some(custom_openal.clone()),
+            },
+            quick_play: QuickPlayConfig {
+                qp_log_file: Some("logs/qp.json".into()),
+                qp_world: Some("SurvivalWorld".into()),
+                qp_server_address: None,
+                qp_realms_id: None,
+            },
+            ..Default::default()
+        };
+        let launch_cfg = LaunchConfig::resolve(
+            &LaunchCliOverrides::default(),
+            &EnvOverrides::default(),
+            &inst_1_21,
+            Some(&overrides),
+            &cfg,
+        );
+        let plan = build_launch_plan(&BuildLaunchOptions {
+            instance: &inst_1_21,
+            version: &ver_1_21,
+            paths: &paths,
+            launch_config: &launch_cfg,
+            account: &acc,
+        })
+        .expect("plan 1.21");
+
+        assert!(plan
+            .jvm_args
+            .contains(&format!("-Dorg.lwjgl.librarypath={}", custom_lwjgl_dir.display())));
+        assert!(plan
+            .jvm_args
+            .contains(&format!("-Dorg.lwjgl.openal.libname={}", custom_openal.display())));
+        assert!(plan.replaced_lwjgl_jars.contains(&custom_lwjgl_jar));
+        let cp_val = plan
+            .jvm_args
+            .windows(2)
+            .find(|w| w[0] == "-cp")
+            .map(|w| w[1].as_str())
+            .unwrap();
+        assert!(cp_val.contains("lwjgl-3.3.6.jar"));
+        assert!(!cp_val.contains("lwjgl-3.3.3.jar"));
+
+        // 1.20+ Quick Play arguments present
+        assert!(plan.game_args.windows(2).any(|w| w == ["--quickPlayPath", "logs/qp.json"]));
+        assert!(plan
+            .game_args
+            .windows(2)
+            .any(|w| w == ["--quickPlaySingleplayer", "SurvivalWorld"]));
+
+        // Pre-1.20 with qpServerAddress maps to --server / --port
+        let inst_1_19 = Instance {
+            minecraft_version: "1.19.4".into(),
+            version_id: "1.19.4".into(),
+            ..inst_1_21.clone()
+        };
+        let ver_1_19: VersionMetadata = serde_json::from_str(
+            r#"{
+                "id": "1.19.4",
+                "mainClass": "net.minecraft.client.main.Main",
+                "arguments": { "jvm": ["-cp", "${classpath}"], "game": ["--username", "${auth_player_name}"] },
+                "libraries": []
+            }"#,
+        )
+        .unwrap();
+        let pre_server_ovr = InstanceOverrides {
+            quick_play: QuickPlayConfig {
+                qp_server_address: Some("play.hypixel.net:25565".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pre_cfg = LaunchConfig::resolve(
+            &LaunchCliOverrides::default(),
+            &EnvOverrides::default(),
+            &inst_1_19,
+            Some(&pre_server_ovr),
+            &cfg,
+        );
+        let pre_plan = build_launch_plan(&BuildLaunchOptions {
+            instance: &inst_1_19,
+            version: &ver_1_19,
+            paths: &paths,
+            launch_config: &pre_cfg,
+            account: &acc,
+        })
+        .expect("pre 1.20 server plan");
+        assert!(pre_plan
+            .game_args
+            .windows(2)
+            .any(|w| w == ["--server", "play.hypixel.net"]));
+        assert!(pre_plan
+            .game_args
+            .windows(2)
+            .any(|w| w == ["--port", "25565"]));
+
+        // Pre-1.20 with qpWorld must return clear error
+        let pre_world_ovr = InstanceOverrides {
+            quick_play: QuickPlayConfig {
+                qp_world: Some("OldWorld".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pre_world_cfg = LaunchConfig::resolve(
+            &LaunchCliOverrides::default(),
+            &EnvOverrides::default(),
+            &inst_1_19,
+            Some(&pre_world_ovr),
+            &cfg,
+        );
+        assert!(build_launch_plan(&BuildLaunchOptions {
+            instance: &inst_1_19,
+            version: &ver_1_19,
+            paths: &paths,
+            launch_config: &pre_world_cfg,
+            account: &acc,
+        })
+        .is_err());
     }
 }

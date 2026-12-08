@@ -1,8 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::config::{Config, DownloadSource};
-use crate::i18n::{resolve_language, Language, LanguageSetting};
+use crate::config::{Config, DownloadSource, LanguageSetting, QuickPlayConfig};
+use crate::launch::{InstanceNativeLibsConfig, NativeLibsConfig};
 use crate::minecraft::Instance;
 
 /// Parsed Java selection preference (`auto`, major version like `21`, or explicit executable path).
@@ -87,13 +87,15 @@ pub struct InstanceOverrides {
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
     pub fullscreen: Option<bool>,
+    pub native_libs: InstanceNativeLibsConfig,
+    pub quick_play: QuickPlayConfig,
 }
 
 /// Resolved global launcher configuration adhering to:
 /// `CLI > Env > Global config.toml > Built-in defaults`.
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
-    pub language: Language,
+    pub language_setting: LanguageSetting,
     pub download_source: DownloadSource,
     pub max_memory_mb: u32,
     pub min_memory_mb: u32,
@@ -112,7 +114,7 @@ pub struct ResolvedConfig {
 
 impl ResolvedConfig {
     pub fn resolve(cli: &GlobalCliOverrides, env: &EnvOverrides, global: &Config) -> Self {
-        let language = resolve_language(cli.lang, env.lang, global.language);
+        let language_setting = cli.lang.or(env.lang).unwrap_or(global.language);
         let max_memory_mb = env.max_memory_mb.unwrap_or(global.max_memory_mb);
         let min_memory_mb = global.min_memory_mb.min(max_memory_mb);
         let msa_client_id = env
@@ -138,7 +140,7 @@ impl ResolvedConfig {
         );
 
         Self {
-            language,
+            language_setting,
             download_source: global.download_source,
             max_memory_mb,
             min_memory_mb,
@@ -171,6 +173,8 @@ pub struct LaunchConfig {
     pub show_game_log: bool,
     pub java_preference: JavaPreference,
     pub java_auto_download: bool,
+    pub native_libs: NativeLibsConfig,
+    pub quick_play: QuickPlayConfig,
 }
 
 impl LaunchConfig {
@@ -237,6 +241,13 @@ impl LaunchConfig {
             .and_then(|o| o.java_auto_download)
             .unwrap_or(global.java.auto_download);
 
+        let native_libs = instance_cfg
+            .map(|o| o.native_libs.resolve_with_global(&global.native_libs))
+            .unwrap_or_else(|| global.native_libs.clone());
+        let quick_play = instance_cfg
+            .map(|o| o.quick_play.clone())
+            .unwrap_or_default();
+
         Self {
             isolate,
             max_memory_mb,
@@ -254,6 +265,8 @@ impl LaunchConfig {
             show_game_log,
             java_preference,
             java_auto_download,
+            native_libs,
+            quick_play,
         }
     }
 }
