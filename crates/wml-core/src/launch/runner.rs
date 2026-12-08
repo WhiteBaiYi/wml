@@ -12,7 +12,7 @@ use tracing::{error, info};
 
 use crate::config::StoragePaths;
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, GameOutputStream, ProgressEvent};
+use crate::events::{params_from, CoreEvent, EventSink, EventSinkExt, LogStream};
 use crate::launch::args::LaunchPlan;
 use crate::launch::java::JavaRuntime;
 use crate::logging::bundle::{create_error_bundle, BundleInput};
@@ -74,12 +74,17 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
         "spawning Minecraft process"
     );
 
-    opts.sink.emit(ProgressEvent::GameLaunching {
-        instance: opts.instance.name.clone(),
-        minecraft_version: opts.instance.minecraft_version.clone(),
-        loader: opts.instance.loader.to_string(),
-        java_major: opts.java.major_version,
-    });
+    opts.sink.stage_with(
+        0,
+        0,
+        "game_launching",
+        params_from([
+            ("instance", opts.instance.name.clone()),
+            ("minecraft_version", opts.instance.minecraft_version.clone()),
+            ("loader", opts.instance.loader.to_string()),
+            ("java_major", opts.java.major_version.to_string()),
+        ]),
+    );
 
     let mut child = Command::new(&opts.java.path)
         .args(&full_args)
@@ -96,13 +101,13 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
 
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
-    let (tx, mut rx) = mpsc::unbounded_channel::<(GameOutputStream, String)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(LogStream, String)>();
 
     let stdout_path_clone = stdout_log_path.clone();
     let stdout_tx = if opts.with_log { Some(tx.clone()) } else { None };
     let stdout_task = tokio::spawn(async move {
         if let Some(stream) = child_stdout {
-            let _ = pump_stream(stream, &stdout_path_clone, stdout_tx, GameOutputStream::Stdout).await;
+            let _ = pump_stream(stream, &stdout_path_clone, stdout_tx, LogStream::Stdout).await;
         }
     });
 
@@ -110,7 +115,7 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
     let stderr_tx = if opts.with_log { Some(tx) } else { drop(tx); None };
     let stderr_task = tokio::spawn(async move {
         if let Some(stream) = child_stderr {
-            let _ = pump_stream(stream, &stderr_path_clone, stderr_tx, GameOutputStream::Stderr).await;
+            let _ = pump_stream(stream, &stderr_path_clone, stderr_tx, LogStream::Stderr).await;
         }
     });
 
@@ -126,7 +131,7 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
                 maybe_line = rx.recv() => {
                     match maybe_line {
                         Some((stream, line)) => {
-                            opts.sink.emit(ProgressEvent::GameOutput { stream, line });
+                            opts.sink.emit(CoreEvent::GameLogLine { stream, line });
                         }
                         None => {
                             if exit_status.is_some() {
@@ -151,7 +156,7 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
     let _ = stdout_task.await;
     let _ = stderr_task.await;
     while let Ok((stream, line)) = rx.try_recv() {
-        opts.sink.emit(ProgressEvent::GameOutput { stream, line });
+        opts.sink.emit(CoreEvent::GameLogLine { stream, line });
     }
 
     let exit_code = status.code().unwrap_or(-1);
@@ -203,8 +208,8 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
 async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     dest_path: &PathBuf,
-    tx: Option<mpsc::UnboundedSender<(GameOutputStream, String)>>,
-    stream_kind: GameOutputStream,
+    tx: Option<mpsc::UnboundedSender<(LogStream, String)>>,
+    stream_kind: LogStream,
 ) -> std::io::Result<()> {
     let mut file = File::create(dest_path).await?;
     let mut lines = BufReader::new(reader).lines();

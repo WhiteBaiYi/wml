@@ -1,16 +1,20 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::Command;
 
 use chrono::{Duration, Utc};
-use zip::write::SimpleFileOptions;
-use zip::{ZipArchive, ZipWriter};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use wml_core::content::nbt::{write_nbt, NbtTag};
+use wml_core::mods::{compute_file_sha512, ModMetaEntry, ModSource, ModsMetadata};
+use zip::ZipArchive;
 
 fn wml_bin() -> &'static str {
     env!("CARGO_BIN_EXE_wml")
 }
 
-fn wml_cmd(secrets_root: &std::path::Path) -> Command {
+fn wml_cmd(secrets_root: &Path) -> Command {
     let mut cmd = Command::new(wml_bin());
     cmd.env("WML_KEYRING_BACKEND", "file")
         .env("LOCALAPPDATA", secrets_root)
@@ -19,7 +23,7 @@ fn wml_cmd(secrets_root: &std::path::Path) -> Command {
     cmd
 }
 
-fn seed_verified_account_config(dir: &std::path::Path, username: &str) {
+fn seed_verified_account_legacy_config(dir: &Path, username: &str) {
     let expires = (Utc::now() + Duration::hours(12)).to_rfc3339();
     let cfg = serde_json::json!({
         "accounts": [{
@@ -40,258 +44,9 @@ fn seed_verified_account_config(dir: &std::path::Path, username: &str) {
     .expect("write config.json");
 }
 
-#[test]
-fn cli_help_and_version_work() {
-    let out = Command::new(wml_bin())
-        .args(["--lang", "en", "--help"])
-        .output()
-        .expect("run --help");
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\nPlay:\n"));
-    assert!(stdout.contains("\nManage:\n"));
-    assert!(stdout.contains("\nTools:\n"));
-    assert!(stdout.contains("run (r)"));
-    assert!(stdout.contains("install (i)"));
-    assert!(stdout.contains("instance (inst)"));
-    assert!(stdout.contains("auth (acc)"));
-    assert!(stdout.contains("config (cfg)"));
-    assert!(stdout.contains("modpack (mp)"));
-    assert!(stdout.contains("logs (log)"));
-    assert!(!stdout.contains("[aliases:"));
-    assert!(!stdout.contains("  versions "));
-    assert!(!stdout.contains("  launch "));
-    assert!(!stdout.contains("  remove "));
-    assert!(!stdout.contains("  alias "));
-    assert!(!stdout.contains("  select "));
-    assert!(!stdout.contains("  account "));
-    assert!(!stdout.contains("  info "));
-    assert!(!stdout.contains("add-offline"));
-
-    let ver = Command::new(wml_bin())
-        .arg("--version")
-        .output()
-        .expect("run --version");
-    assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("wml"));
-}
-
-#[test]
-fn bare_wml_first_run_shows_help_and_bad_command_hints_subcommand_help() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-
-    // First-run bare `wml` with no default instance shows clean 3-group help
-    let out = Command::new(wml_bin())
-        .args(["--lang", "en", "--dir"])
-        .arg(tmp.path())
-        .output()
-        .expect("run bare wml");
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Play:"));
-    assert!(stdout.contains("Manage:"));
-    assert!(stdout.contains("Tools:"));
-    assert!(stdout.contains("run (r)"));
-
-    // Missing target on `wml i` (without `-s`) fails cleanly with `wml i --help` hint and NO zip bundle!
-    let bad = Command::new(wml_bin())
-        .args(["--lang", "en", "--dir"])
-        .arg(tmp.path())
-        .arg("i")
-        .output()
-        .expect("run wml i");
-    assert!(!bad.status.success());
-    let stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(stderr.contains("wml i --help"), "stderr was: {stderr}");
-    assert!(!stderr.contains("Error log bundle"), "obvious error must not create zip bundle");
-
-    // Obvious unsupported NeoForge MC version (e.g. 1.19.4) must NOT create a zip bundle!
-    let bad_nf = Command::new(wml_bin())
-        .args(["--lang", "en", "--dir"])
-        .arg(tmp.path())
-        .args(["i", "-s", "1.19.4", "-l", "neoforge"])
-        .output()
-        .expect("run unsupported neoforge");
-    assert!(!bad_nf.status.success());
-    let bad_nf_err = String::from_utf8_lossy(&bad_nf.stderr);
-    assert!(bad_nf_err.contains("1.20.1+") && bad_nf_err.contains("26.1+"));
-    assert!(!bad_nf_err.contains("Error log bundle"));
-    let zip_count = fs::read_dir(tmp.path().join("logs"))
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().map(|x| x == "zip").unwrap_or(false))
-        .count();
-    assert_eq!(zip_count, 0, "obvious validation errors must not emit zip bundles");
-
-    // Chinese 3-group help and contextual error hint via `--lang zh`
-    let zh_help = Command::new(wml_bin())
-        .args(["--lang", "zh", "--help"])
-        .output()
-        .expect("run --lang zh --help");
-    assert!(zh_help.status.success());
-    let zh_stdout = String::from_utf8_lossy(&zh_help.stdout);
-    assert!(zh_stdout.contains("跨平台命令行游戏启动器"));
-    assert!(zh_stdout.contains("\n日常游玩:\n"));
-    assert!(zh_stdout.contains("\n资源管理:\n"));
-    assert!(zh_stdout.contains("\n引导与排障:\n"));
-    assert!(zh_stdout.contains("run (r)"));
-    assert!(zh_stdout.contains("instance (inst)"));
-
-    let zh_bad = Command::new(wml_bin())
-        .args(["--lang", "zh", "--dir"])
-        .arg(tmp.path())
-        .args(["i", "--unknown-flag"])
-        .output()
-        .expect("run zh bad");
-    assert_eq!(zh_bad.status.code(), Some(2));
-    let zh_stderr = String::from_utf8_lossy(&zh_bad.stderr);
-    assert!(zh_stderr.contains("提示:"));
-    assert!(zh_stderr.contains("wml i --help"));
-}
-
-#[test]
-fn config_account_status_list_and_logs_export_end_to_end() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dir = tmp.path().join("game");
-    let secrets_root = tmp.path().join("os-secrets-home");
-    fs::create_dir_all(&dir).expect("mkdir game");
-    fs::create_dir_all(&secrets_root).expect("mkdir secrets");
-
-    // 1. config path --json
-    let path_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["--json", "cfg", "path"])
-        .output()
-        .expect("cfg path");
-    assert!(path_out.status.success());
-    let path_json: serde_json::Value =
-        serde_json::from_slice(&path_out.stdout).expect("valid json");
-    assert_eq!(path_json["data_dir"], dir.to_string_lossy().as_ref());
-    let secrets_dir = path_json["secrets_dir"].as_str().expect("secrets_dir str");
-    assert!(
-        !std::path::Path::new(secrets_dir).starts_with(&dir),
-        "secrets_dir must be outside --dir"
-    );
-
-    // 2. config set & get (using toml_edit on config.toml)
-    let set_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["cfg", "set", "max_memory_mb", "4096"])
-        .output()
-        .expect("cfg set");
-    assert!(set_out.status.success());
-    assert!(dir.join("config.toml").is_file());
-
-    let get_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["cfg", "get", "max_memory_mb"])
-        .output()
-        .expect("cfg get");
-    assert!(get_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&get_out.stdout).trim(), "4096");
-
-    // 3. account status shows unauthenticated by default (no offline fallback)
-    let st_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["--json", "acc", "status"])
-        .output()
-        .expect("acc status");
-    assert!(st_out.status.success());
-    let status: serde_json::Value =
-        serde_json::from_slice(&st_out.stdout).expect("status json");
-    assert_eq!(status["authenticated"], false);
-    assert_eq!(status["ownership_verified"], false);
-
-    // 4. list empty instances --json
-    let ls_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["--json", "ls"])
-        .output()
-        .expect("ls");
-    assert!(ls_out.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&ls_out.stdout).expect("json"),
-        serde_json::json!([])
-    );
-
-    // 5. logs export creates valid standardized zip bundle
-    let bundle_path = dir.join("custom-bundle.zip");
-    let log_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["log", "export", "-o"])
-        .arg(&bundle_path)
-        .output()
-        .expect("log export");
-    assert!(log_out.status.success());
-    assert!(bundle_path.is_file());
-
-    let mut zip = ZipArchive::new(File::open(&bundle_path).expect("open zip")).expect("zip");
-    assert!(zip.by_name("summary.json").is_ok());
-    assert!(zip.by_name("wml.log").is_ok());
-}
-
-#[test]
-fn modpack_inspect_detects_modrinth_and_curseforge_archives() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-
-    // Create a minimal .mrpack
-    let mrpack = tmp.path().join("demo.mrpack");
-    {
-        let mut w = ZipWriter::new(File::create(&mrpack).expect("create"));
-        w.start_file("modrinth.index.json", SimpleFileOptions::default())
-            .expect("start");
-        w.write_all(
-            br#"{
-                "formatVersion": 1,
-                "game": "minecraft",
-                "versionId": "1.0.0",
-                "name": "Demo Pack",
-                "files": [],
-                "dependencies": {
-                    "minecraft": "1.21.4",
-                    "neoforge": "21.4.120"
-                }
-            }"#,
-        )
-        .expect("write");
-        w.finish().expect("finish");
-    }
-
-    let out = Command::new(wml_bin())
-        .args(["--dir"])
-        .arg(tmp.path())
-        .args(["--json", "mp", "inspect"])
-        .arg(&mrpack)
-        .output()
-        .expect("mp inspect");
-    assert!(out.status.success());
-    let info: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(info["archive_format"], "zip");
-    assert_eq!(info["modpack_type"], "modrinth");
-    assert_eq!(info["minecraft_version"], "1.21.4");
-    assert_eq!(info["loader"], "neoforge");
-    assert_eq!(info["loader_version"], "21.4.120");
-}
-
-#[test]
-fn launch_enforces_verified_auth_and_supports_ids_aliases_and_crash_bundles() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dir = tmp.path().join("game");
-    let secrets_root = tmp.path().join("os-secrets-home");
-    fs::create_dir_all(&dir).expect("mkdir game");
-    fs::create_dir_all(&secrets_root).expect("mkdir secrets");
-
-    // Seed a minimal installed instance on disk (no network needed)
-    let inst_dir = dir.join("versions").join("test-inst");
-    fs::create_dir_all(&inst_dir).expect("mkdir");
+fn seed_ready_instance(dir: &Path, id: u32, name: &str, loader: &str, loader_ver: Option<&str>) {
+    let inst_dir = dir.join("versions").join(name);
+    fs::create_dir_all(&inst_dir).expect("mkdir inst");
     fs::write(
         inst_dir.join("version.json"),
         r#"{
@@ -306,702 +61,637 @@ fn launch_enforces_verified_auth_and_supports_ids_aliases_and_crash_bundles() {
         }"#,
     )
     .expect("write version.json");
-    fs::write(inst_dir.join("1.21.4.jar"), b"fake-jar").expect("write jar");
-    fs::write(
-        dir.join("instances.json"),
-        r#"{
-            "instances": {
-                "test-inst": {
-                    "name": "test-inst",
-                    "minecraft_version": "1.21.4",
-                    "loader": "vanilla",
-                    "version_id": "1.21.4",
-                    "isolated": true,
-                    "created_at": "2026-12-03T00:00:00Z"
-                }
-            }
-        }"#,
-    )
-    .expect("write instances.json");
+    fs::write(inst_dir.join("1.21.4.jar"), b"fake-client-jar").expect("write client jar");
 
-    // Without a verified official account, launch MUST be rejected!
-    let unauth = wml_cmd(&secrets_root)
-        .args(["--lang", "en", "--dir"])
-        .arg(&dir)
-        .args(["1", "--dry-run"])
+    let instances_file = dir.join("instances.json");
+    let mut reg: serde_json::Value = if instances_file.is_file() {
+        serde_json::from_str(&fs::read_to_string(&instances_file).unwrap()).unwrap()
+    } else {
+        serde_json::json!({ "schema_version": 1, "instances": {} })
+    };
+    reg["instances"][name] = serde_json::json!({
+        "id": id,
+        "name": name,
+        "state": "ready",
+        "minecraft_version": "1.21.4",
+        "loader": loader,
+        "loader_version": loader_ver,
+        "version_id": "1.21.4",
+        "isolated": true,
+        "created_at": "2026-12-07T00:00:00Z"
+    });
+    fs::write(&instances_file, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
+}
+
+#[test]
+fn streamlined_root_inst_and_run_help_match_v050_2x6_design() {
+    // 1. English root help: 2 groups, 6 modules, NO Arguments / Launch Options, concise 1 screen
+    let en = Command::new(wml_bin())
+        .args(["--lang", "en", "-h"])
         .output()
-        .expect("unauth launch");
-    assert!(!unauth.status.success());
-    let unauth_err = String::from_utf8_lossy(&unauth.stderr);
-    assert!(
-        unauth_err.contains("Authentication required"),
-        "unexpected stderr: {unauth_err}"
-    );
-
-    // Seed a legacy verified official account config.json; next run auto-migrates it to
-    // config.toml + state.json + encrypted secrets_dir and scrubs plaintext tokens!
-    seed_verified_account_config(&dir, "VerifiedPlayer");
-
-    // Select by numeric ID (auto-backfilled ID 1)
-    let sel = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["select", "1"])
-        .output()
-        .expect("select by id");
-    assert!(
-        sel.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&sel.stderr)
-    );
-    assert!(!dir.join("config.json").exists(), "legacy config.json must be removed after migration");
-    assert!(dir.join("config.toml").is_file(), "config.toml must be generated");
-    assert!(dir.join("state.json").is_file(), "state.json must be generated");
-
-    // Add alias via numeric ID: `wml al add 1 surv`
-    let add_al = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["al", "add", "1", "surv"])
-        .output()
-        .expect("al add");
-    assert!(
-        add_al.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&add_al.stderr)
-    );
-
-    // Reject purely numeric or reserved command aliases
-    let bad_num = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["al", "add", "1", "999"])
-        .output()
-        .expect("bad num alias");
-    assert!(!bad_num.status.success());
-
-    let bad_cmd = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["al", "add", "1", "ls"])
-        .output()
-        .expect("bad cmd alias");
-    assert!(!bad_cmd.status.success());
-
-    // Bare `wml --dry-run --json` launches selected instance with redacted token!
-    let bare = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["--json", "--dry-run"])
-        .output()
-        .expect("bare dry-run");
-    assert!(
-        bare.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&bare.stderr)
-    );
-    let plan: serde_json::Value = serde_json::from_slice(&bare.stdout).expect("json");
-    assert_eq!(plan["instance"], "test-inst");
-    assert_eq!(plan["account"], "VerifiedPlayer");
-    assert_eq!(plan["ownership_verified"], true);
-    let args = plan["args"].as_array().expect("args array");
-    assert!(args.iter().any(|a| a == "net.minecraft.client.main.Main"));
-    assert!(args.iter().any(|a| a == "msa"));
-    assert!(args.iter().any(|a| a == "[REDACTED]"));
-    assert!(!args.iter().any(|a| a == "eyJhbGciOiJSUzI1NiJ9.supersecret.jwt"));
-
-    // Launch by numeric ID: `wml 1 --dry-run`
-    let by_id = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["1", "--dry-run", "--json"])
-        .output()
-        .expect("launch by id");
-    assert!(by_id.status.success());
-    let by_id_json: serde_json::Value = serde_json::from_slice(&by_id.stdout).expect("json");
-    assert_eq!(by_id_json["instance"], "test-inst");
-
-    // Launch by alias: `wml surv --dry-run`
-    let by_alias = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["surv", "--dry-run"])
-        .output()
-        .expect("launch by alias");
-    assert!(by_alias.status.success());
-    let stdout = String::from_utf8_lossy(&by_alias.stdout);
-    assert!(stdout.contains("VerifiedPlayer"));
-    assert!(!stdout.contains("supersecret.jwt"));
-
-    // `wml ls` displays ID and ALIASES
-    let ls_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .arg("ls")
-        .output()
-        .expect("ls");
-    assert!(ls_out.status.success());
-    let ls_text = String::from_utf8_lossy(&ls_out.stdout);
-    assert!(ls_text.contains("ID"));
-    assert!(ls_text.contains("ALIASES"));
-    assert!(ls_text.contains("surv"));
-
-    // Remove alias cleanly
-    let rm_al = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["al", "rm", "surv"])
-        .output()
-        .expect("al rm");
-    assert!(rm_al.status.success());
-
-    // Extract a generic .tar.gz archive directly into `test-inst`
-    let tgz_path = dir.join("extras.tar.gz");
-    {
-        let f = File::create(&tgz_path).expect("create tgz");
-        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
-        let mut builder = tar::Builder::new(enc);
-        let data = b"hello-config";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "config/demo.txt", &data[..])
-            .expect("append");
-        builder.finish().expect("finish");
+        .expect("en -h");
+    assert!(en.status.success());
+    let en_out = String::from_utf8_lossy(&en.stdout);
+    assert!(en_out.contains("\nGame:\n"));
+    assert!(en_out.contains("\nLauncher:\n"));
+    for module in ["inst (i)", "auth (a)", "cfg (c)", "java (j)", "log (lg)", "tools (t)"] {
+        assert!(en_out.contains(module), "missing '{module}' in:\n{en_out}");
     }
-    let mp_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["mp", "i"])
-        .arg(&tgz_path)
-        .args(["--into", "test-inst"])
-        .output()
-        .expect("mp install generic");
-    assert!(
-        mp_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&mp_out.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(inst_dir.join("config").join("demo.txt")).expect("read extracted"),
-        "hello-config"
-    );
+    assert!(!en_out.contains("Arguments:"));
+    assert!(!en_out.contains("Launch Options:"));
+    assert!(!en_out.contains("modpack (mp)"));
+    assert!(!en_out.contains("  install "));
+    assert!(en_out.lines().count() <= 35, "root help too tall:\n{en_out}");
 
-    // Disable online Java auto-download in this offline integration test
-    let disable_dl = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["cfg", "set", "java.auto_download", "false"])
+    // 2. Chinese root help
+    let zh = Command::new(wml_bin())
+        .args(["--lang", "zh", "-h"])
         .output()
-        .expect("disable java auto download");
-    assert!(disable_dl.status.success());
+        .expect("zh -h");
+    assert!(zh.status.success());
+    let zh_out = String::from_utf8_lossy(&zh.stdout);
+    assert!(zh_out.contains("\n游戏管理:\n"));
+    assert!(zh_out.contains("\n启动器管理:\n"));
+    assert!(!zh_out.contains("启动选项:"));
+    assert!(!zh_out.contains("参数:"));
 
-    // Launching fake jar directly should exit non-zero and auto-create a compressed error bundle
-    let crash_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["test-inst", "--with-log"])
+    // 3. `wml i -h` grouped into Instance Actions & Instance Content
+    let inst_en = Command::new(wml_bin())
+        .args(["--lang", "en", "i", "-h"])
         .output()
-        .expect("launch fake jar");
-    assert!(!crash_out.status.success());
-    let crash_stderr = String::from_utf8_lossy(&crash_out.stderr);
-    assert!(
-        crash_stderr.contains("exited abnormally"),
-        "unexpected stderr: {crash_stderr}"
-    );
-    let bundles: Vec<_> = fs::read_dir(dir.join("logs"))
-        .expect("logs dir")
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|e| e == "zip").unwrap_or(false))
-        .collect();
-    assert!(!bundles.is_empty(), "expected automatic error zip bundle");
+        .expect("i -h");
+    assert!(inst_en.status.success());
+    let inst_out = String::from_utf8_lossy(&inst_en.stdout);
+    assert!(inst_out.contains("Instance Actions:"));
+    assert!(inst_out.contains("Instance Content"));
+    for item in [
+        "run (r)",
+        "add (a)",
+        "list (ls)",
+        "info (in)",
+        "use (u)",
+        "set (s)",
+        "update (up)",
+        "remove (rm)",
+        "search (q)",
+        "alias (al)",
+        "export (ex)",
+        "mod (m)",
+        "world (w)",
+        "server (sv)",
+        "resourcepack (rp)",
+        "shader (sh)",
+    ] {
+        assert!(inst_out.contains(item), "missing '{item}' in wml i -h:\n{inst_out}");
+    }
+
+    // 4. `wml i r -h` retains full Launch Options
+    let run_help = Command::new(wml_bin())
+        .args(["--lang", "en", "i", "r", "-h"])
+        .output()
+        .expect("i r -h");
+    assert!(run_help.status.success());
+    let run_out = String::from_utf8_lossy(&run_help.stdout);
+    assert!(run_out.contains("--java"));
+    assert!(run_out.contains("--max-memory"));
+    assert!(run_out.contains("--dry-run"));
+    assert!(run_out.contains("--with-log"));
+
+    // 5. Version flag prints 0.5.0
+    let ver = Command::new(wml_bin()).arg("-V").output().expect("-V");
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("0.5.0"));
 }
 
 #[test]
-fn incomplete_instance_is_listed_blocked_from_launch_and_cleanly_removable() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dir = tmp.path();
-
-    // Simulate a pre-registered instance whose install was interrupted mid-way (`state: "installing"`).
-    let partial_dir = dir.join("versions").join("broken-pack");
-    fs::create_dir_all(&partial_dir).expect("mkdir");
-    fs::write(partial_dir.join("1.21.4.jar.part"), b"partial").expect("write partial");
-    fs::write(
-        dir.join("instances.json"),
-        r#"{
-            "next_id": 2,
-            "instances": {
-                "broken-pack": {
-                    "id": 1,
-                    "name": "broken-pack",
-                    "aliases": ["bp"],
-                    "state": "installing",
-                    "minecraft_version": "1.21.4",
-                    "loader": "neoforge",
-                    "version_id": "1.21.4",
-                    "isolated": true,
-                    "created_at": "2026-12-03T00:00:00Z"
-                }
-            }
-        }"#,
-    )
-    .expect("write instances.json");
-
-    // 1. `wml ls --json` clearly shows it with state = "installing"
-    let ls_out = Command::new(wml_bin())
-        .args(["--dir"])
-        .arg(dir)
-        .args(["--json", "ls"])
-        .output()
-        .expect("ls");
-    assert!(ls_out.status.success());
-    let items: serde_json::Value = serde_json::from_slice(&ls_out.stdout).expect("json");
-    assert_eq!(items[0]["name"], "broken-pack");
-    assert_eq!(items[0]["state"], "installing");
-
-    // 2. Launching it by ID or alias is rejected with actionable guidance
-    let launch_out = Command::new(wml_bin())
-        .args(["--lang", "en", "--dir"])
-        .arg(dir)
-        .arg("1")
-        .output()
-        .expect("launch incomplete");
-    assert!(!launch_out.status.success());
-    let stderr = String::from_utf8_lossy(&launch_out.stderr);
-    assert!(
-        stderr.contains("incomplete") && stderr.contains("wml inst rm 1"),
-        "unexpected stderr: {stderr}"
-    );
-
-    // 3. `wml rm 1 -y` removes both the registry entry and the partial directory on disk!
-    let rm_out = Command::new(wml_bin())
-        .args(["--dir"])
-        .arg(dir)
-        .args(["rm", "1", "-y"])
-        .output()
-        .expect("rm incomplete");
-    assert!(
-        rm_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&rm_out.stderr)
-    );
-    assert!(!partial_dir.exists(), "partial directory should be deleted");
-}
-
-#[test]
-fn wml_core_cargo_toml_has_no_cli_or_openssl_or_libdbus_dependencies() {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let core_toml_path = manifest_dir
-        .parent()
-        .expect("crates dir")
-        .join("wml-core")
-        .join("Cargo.toml");
-    let raw = fs::read_to_string(&core_toml_path).expect("read wml-core Cargo.toml");
-    assert!(!raw.contains("clap"), "wml-core must not depend on clap");
-    assert!(
-        !raw.contains("indicatif"),
-        "wml-core must not depend on indicatif"
-    );
-    assert!(
-        !raw.contains("openssl"),
-        "wml-core must not depend on openssl"
-    );
-    assert!(
-        !raw.contains("\"sync-secret-service\""),
-        "wml-core must not use sync-secret-service (pulls C libdbus-sys)"
-    );
-    assert!(
-        !raw.contains("libdbus"),
-        "wml-core must not depend on libdbus"
-    );
-}
-
-#[test]
-fn config_toml_preserves_comments_and_legacy_migration_scrubs_tokens_end_to_end() {
+fn tools_banner_doctor_cfg_java_and_log_shorthands_return_unified_core_response() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("game");
-    let secrets_root = tmp.path().join("os-secrets");
-    fs::create_dir_all(&dir).expect("mkdir game");
-    fs::create_dir_all(&secrets_root).expect("mkdir secrets");
+    let secrets = tmp.path().join("secrets");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&secrets).unwrap();
 
-    // 1. Seed legacy config.json with plaintext token and verify auto-migration scrubs it completely
-    seed_verified_account_config(&dir, "MigratedUser");
-    let status_out = wml_cmd(&secrets_root)
+    // 1. `wml t b --json` (tools banner)
+    let banner = wml_cmd(&secrets)
         .args(["--dir"])
         .arg(&dir)
-        .args(["--json", "acc", "status"])
+        .args(["--json", "t", "b"])
         .output()
-        .expect("acc status after migration");
-    assert!(
-        status_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&status_out.stderr)
-    );
-    let st: serde_json::Value = serde_json::from_slice(&status_out.stdout).expect("json");
-    assert_eq!(st["authenticated"], true);
-    assert_eq!(st["username"], "MigratedUser");
-    assert_eq!(st["ownership_verified"], true);
+        .expect("t b");
+    assert!(banner.status.success(), "stderr: {}", String::from_utf8_lossy(&banner.stderr));
+    let bj: serde_json::Value = serde_json::from_slice(&banner.stdout).expect("banner json");
+    assert_eq!(bj["schema_version"], 1);
+    assert_eq!(bj["module"], "tools");
+    assert_eq!(bj["action"], "banner");
+    assert_eq!(bj["ok"], true);
+    assert_eq!(bj["data"]["version"], "0.5.0");
+    assert!(bj["data"]["ascii_art"].as_array().unwrap().len() >= 5);
 
-    assert!(!dir.join("config.json").exists(), "legacy config.json should be removed");
-    assert!(dir.join("config.toml").is_file(), "config.toml should exist");
-    assert!(dir.join("state.json").is_file(), "state.json should exist");
+    // 2. `wml t doc --json` (tools doctor)
+    let doc = wml_cmd(&secrets)
+        .env("WML_MSA_CLIENT_ID", "test-client-id")
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "t", "doc"])
+        .output()
+        .expect("t doc");
+    assert!(doc.status.success());
+    let dj: serde_json::Value = serde_json::from_slice(&doc.stdout).expect("doctor json");
+    assert_eq!(dj["schema_version"], 1);
+    assert_eq!(dj["module"], "tools");
+    assert_eq!(dj["action"], "doctor");
+    assert_eq!(dj["ok"], true);
+    assert_eq!(dj["data"]["healthy"], true);
+    assert_eq!(dj["data"]["checks"].as_array().unwrap().len(), 5);
 
-    // Ensure ZERO plaintext tokens exist anywhere inside --dir or os-secrets
-    for root in [&dir, &secrets_root] {
+    // 3. `wml c p --json`, `wml c s`, `wml c in`, `wml c ls`, `wml c i -f`, `wml c rm -y`
+    let path_out = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "c", "p"])
+        .output()
+        .expect("c p");
+    assert!(path_out.status.success());
+    let pj: serde_json::Value = serde_json::from_slice(&path_out.stdout).expect("c p json");
+    assert_eq!(pj["module"], "cfg");
+    assert_eq!(pj["action"], "path");
+    let secrets_dir = pj["data"]["secrets_dir"].as_str().unwrap();
+    assert!(!Path::new(secrets_dir).starts_with(&dir));
+
+    let init_out = wml_cmd(&secrets)
+        .args(["--lang", "zh", "--dir"])
+        .arg(&dir)
+        .args(["--json", "c", "i", "-f"])
+        .output()
+        .expect("c i -f");
+    assert!(init_out.status.success());
+    assert!(fs::read_to_string(dir.join("config.toml"))
+        .unwrap()
+        .contains("WML 主配置文件"));
+
+    let set_out = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "c", "s", "max_memory_mb", "6144"])
+        .output()
+        .expect("c s");
+    assert!(set_out.status.success());
+    let sj: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(sj["data"]["value"], "6144");
+    // Comments preserved by toml_edit
+    assert!(fs::read_to_string(dir.join("config.toml"))
+        .unwrap()
+        .contains("WML 主配置文件"));
+
+    let info_out = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "c", "in", "max_memory_mb"])
+        .output()
+        .expect("c in");
+    assert!(info_out.status.success());
+    let ij: serde_json::Value = serde_json::from_slice(&info_out.stdout).unwrap();
+    assert_eq!(ij["data"]["value"], "6144");
+
+    let reset_out = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "c", "rm", "-y"])
+        .output()
+        .expect("c rm");
+    assert!(reset_out.status.success());
+
+    // 4. `wml j ls --json` & `wml j u 21 --json`
+    let jls = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "j", "ls"])
+        .output()
+        .expect("j ls");
+    assert!(jls.status.success());
+    let jj: serde_json::Value = serde_json::from_slice(&jls.stdout).unwrap();
+    assert_eq!(jj["module"], "java");
+    assert_eq!(jj["action"], "list");
+    assert_eq!(jj["data"]["auto_download"], false);
+
+    let juse = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "j", "u", "21"])
+        .output()
+        .expect("j u");
+    assert!(juse.status.success());
+    let juj: serde_json::Value = serde_json::from_slice(&juse.stdout).unwrap();
+    assert_eq!(juj["data"]["selection"], "21");
+
+    // 5. `wml lg ls`, `wml lg ex`, `wml lg cl`
+    let bundle = dir.join("diag.zip");
+    let lex = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "lg", "ex", "-o"])
+        .arg(&bundle)
+        .output()
+        .expect("lg ex");
+    assert!(lex.status.success());
+    assert!(bundle.is_file());
+    let mut zip = ZipArchive::new(File::open(&bundle).unwrap()).unwrap();
+    assert!(zip.by_name("summary.json").is_ok());
+    assert!(zip.by_name("wml.log").is_ok());
+
+    let lcl = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "lg", "cl", "--keep", "5"])
+        .output()
+        .expect("lg cl");
+    assert!(lcl.status.success());
+
+    // 6. Unauthenticated `wml a in --json` emits structured CoreError
+    let ainfo = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "a", "in"])
+        .output()
+        .expect("a in");
+    assert!(!ainfo.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&ainfo.stderr).expect("CoreError json");
+    assert_eq!(err_json["schema_version"], 1);
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["code"], "AUTH_REQUIRED");
+}
+
+#[test]
+fn inst_lifecycle_aliases_launch_content_and_mrpack_export_work_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("game");
+    let secrets = tmp.path().join("secrets");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&secrets).unwrap();
+
+    seed_verified_account_legacy_config(&dir, "Alex");
+    seed_ready_instance(&dir, 1, "fabric-main", "fabric", Some("0.16.10"));
+
+    // Select via `wml i u 1` (also triggers legacy config.json migration & scrubbing)
+    let use_out = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "u", "1"])
+        .output()
+        .expect("i u 1");
+    assert!(use_out.status.success(), "stderr: {}", String::from_utf8_lossy(&use_out.stderr));
+    assert!(!dir.join("config.json").exists());
+    assert!(dir.join("config.toml").is_file());
+
+    // Ensure ZERO plaintext tokens exist anywhere on disk
+    for root in [&dir, &secrets] {
         for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
             if entry.file_type().is_file() {
-                let bytes = fs::read(entry.path()).unwrap_or_default();
-                let text = String::from_utf8_lossy(&bytes);
-                assert!(
-                    !text.contains("eyJhbGciOiJSUzI1NiJ9.supersecret.jwt"),
-                    "plaintext access_token leaked in {}",
-                    entry.path().display()
-                );
-                assert!(
-                    !text.contains("M.R3_BAY.refresh"),
-                    "plaintext refresh_token leaked in {}",
-                    entry.path().display()
-                );
+                let raw = fs::read(entry.path()).unwrap_or_default();
+                let text = String::from_utf8_lossy(&raw);
+                assert!(!text.contains("eyJhbGciOiJSUzI1NiJ9.supersecret.jwt"));
+                assert!(!text.contains("M.R3_BAY.refresh"));
             }
         }
     }
 
-    // 2. Hand-edit config.toml with a custom comment and verify `wml cfg set` preserves it via toml_edit
-    let cfg_path = dir.join("config.toml");
-    let with_comment = format!(
-        "# USER CUSTOM COMMENT MUST SURVIVE\n{}",
-        fs::read_to_string(&cfg_path).expect("read config.toml")
-    );
-    fs::write(&cfg_path, with_comment).expect("write comment");
-
-    let set_out = wml_cmd(&secrets_root)
+    // Aliases: add, list, reject reserved v0.5.0 module/shorthand/target names
+    let al_add = wml_cmd(&secrets)
         .args(["--dir"])
         .arg(&dir)
-        .args(["cfg", "set", "max_memory_mb", "6144"])
+        .args(["--json", "i", "al", "a", "1", "fm"])
         .output()
-        .expect("cfg set");
-    assert!(set_out.status.success());
+        .expect("i al a");
+    assert!(al_add.status.success());
 
-    let updated = fs::read_to_string(&cfg_path).expect("read updated config.toml");
-    assert!(updated.contains("# USER CUSTOM COMMENT MUST SURVIVE"));
-    assert!(updated.contains("max_memory_mb = 6144"));
-}
+    for reserved in ["inst", "i", "auth", "a", "cfg", "c", "java", "j", "log", "lg", "tools", "t", "default", "latest", "123"] {
+        let bad = wml_cmd(&secrets)
+            .args(["--dir"])
+            .arg(&dir)
+            .args(["i", "al", "a", "1", reserved])
+            .output()
+            .expect("bad alias");
+        assert!(!bad.status.success(), "reserved alias '{reserved}' should be rejected");
+    }
 
-#[test]
-fn java_ls_instance_toml_and_init_bilingual_comments_work_end_to_end() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dir = tmp.path().join("game");
-    let secrets_root = tmp.path().join("os-secrets");
-    fs::create_dir_all(&dir).expect("mkdir game");
-    fs::create_dir_all(&secrets_root).expect("mkdir secrets");
-
-    // 1. `wml --lang zh init` generates Chinese-commented config.toml with [java] template
-    let init_zh = wml_cmd(&secrets_root)
-        .args(["--lang", "zh", "--dir"])
-        .arg(&dir)
-        .args(["init", "--force"])
-        .output()
-        .expect("init zh");
-    assert!(
-        init_zh.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&init_zh.stderr)
-    );
-    let zh_toml = fs::read_to_string(dir.join("config.toml")).expect("read zh toml");
-    assert!(zh_toml.contains("WML 主配置文件"));
-    assert!(zh_toml.contains("[java]"));
-
-    // 2. `wml --lang en init --force` generates English-commented config.toml
-    let init_en = wml_cmd(&secrets_root)
-        .args(["--lang", "en", "--dir"])
-        .arg(&dir)
-        .args(["init", "--force"])
-        .output()
-        .expect("init en");
-    assert!(init_en.status.success());
-    let en_toml = fs::read_to_string(dir.join("config.toml")).expect("read en toml");
-    assert!(en_toml.contains("WML Primary Configuration"));
-    assert!(en_toml.contains("[java]"));
-
-    // 3. `wml java ls --json` returns valid JSON array
-    let java_ls = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["--json", "java", "ls"])
-        .output()
-        .expect("java ls");
-    assert!(java_ls.status.success());
-    let javas: serde_json::Value = serde_json::from_slice(&java_ls.stdout).expect("java ls json");
-    assert!(javas.is_array());
-
-    // 4. `wml inst set` creates & updates instance.toml preserving comments
-    let inst_dir = dir.join("versions").join("demo-inst");
-    fs::create_dir_all(&inst_dir).expect("mkdir inst");
-    fs::write(
-        dir.join("instances.json"),
-        r#"{
-            "schema_version": 1,
-            "next_id": 2,
-            "instances": {
-                "demo-inst": {
-                    "id": 1,
-                    "name": "demo-inst",
-                    "state": "ready",
-                    "minecraft_version": "1.21.4",
-                    "loader": "vanilla",
-                    "version_id": "1.21.4",
-                    "isolated": true,
-                    "created_at": "2026-12-03T00:00:00Z"
-                }
-            }
-        }"#,
-    )
-    .expect("write instances.json");
-
-    let inst_set = wml_cmd(&secrets_root)
-        .args(["--lang", "zh", "--dir"])
-        .arg(&dir)
-        .args(["inst", "set", "1", "--java", "21", "--memory", "4096"])
-        .output()
-        .expect("inst set");
-    assert!(
-        inst_set.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&inst_set.stderr)
-    );
-    let inst_toml_path = inst_dir.join("instance.toml");
-    assert!(inst_toml_path.is_file());
-    let inst_toml = fs::read_to_string(&inst_toml_path).expect("read instance.toml");
-    assert!(inst_toml.contains("WML 实例配置文件"));
-    assert!(inst_toml.contains("selection = \"21\""));
-    assert!(inst_toml.contains("max_memory_mb = 4096"));
-
-    let inst_cfg_out = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["--json", "inst", "info", "1"])
-        .output()
-        .expect("inst info");
-    assert!(inst_cfg_out.status.success());
-    let inst_cfg_json: serde_json::Value =
-        serde_json::from_slice(&inst_cfg_out.stdout).expect("inst info json");
-    assert_eq!(inst_cfg_json["config"]["java"]["selection"], "21");
-    assert_eq!(inst_cfg_json["config"]["max_memory_mb"], 4096);
-
-    // 5. Verify default java.auto_download is false (never auto-downloads silently)
-    let auto_dl = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["cfg", "get", "java.auto_download"])
-        .output()
-        .expect("get auto_download");
-    assert!(auto_dl.status.success());
-    assert_eq!(String::from_utf8_lossy(&auto_dl.stdout).trim(), "false");
-
-    // 6. `wml java use 21` updates global [java].selection in config.toml
-    let java_use = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["java", "use", "21"])
-        .output()
-        .expect("java use");
-    assert!(java_use.status.success());
-    let java_sel = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["cfg", "get", "java.selection"])
-        .output()
-        .expect("get java.selection");
-    assert_eq!(String::from_utf8_lossy(&java_sel.stdout).trim(), "21");
-}
-
-#[test]
-fn new_grouped_commands_unified_install_and_hidden_legacy_aliases_all_work() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dir = tmp.path().join("game");
-    let secrets_root = tmp.path().join("os-secrets");
-    fs::create_dir_all(&dir).expect("mkdir game");
-    fs::create_dir_all(&secrets_root).expect("mkdir secrets");
-
-    // Seed verified account + instance
-    seed_verified_account_config(&dir, "CliTester");
-    let inst_dir = dir.join("versions").join("pack-inst");
-    fs::create_dir_all(&inst_dir).expect("mkdir inst");
-    fs::write(
-        inst_dir.join("version.json"),
-        r#"{
-            "id": "1.21.4",
-            "mainClass": "net.minecraft.client.main.Main",
-            "arguments": {
-                "jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"],
-                "game": ["--username", "${auth_player_name}", "--accessToken", "${auth_access_token}"]
-            },
-            "libraries": []
-        }"#,
-    )
-    .expect("write version.json");
-    fs::write(inst_dir.join("1.21.4.jar"), b"fake").expect("jar");
-    fs::write(
-        dir.join("instances.json"),
-        r#"{
-            "schema_version": 1,
-            "next_id": 2,
-            "instances": {
-                "pack-inst": {
-                    "id": 1,
-                    "name": "pack-inst",
-                    "state": "ready",
-                    "minecraft_version": "1.21.4",
-                    "loader": "vanilla",
-                    "version_id": "1.21.4",
-                    "isolated": true,
-                    "created_at": "2026-12-03T00:00:00Z"
-                }
-            }
-        }"#,
-    )
-    .expect("write instances.json");
-
-    // 1. New `wml use 1`, `wml inst alias add 1 pk`, `wml inst set` (memory, jvm-args, width/height), `wml inst info`
-    assert!(wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["use", "1"])
-        .output()
-        .expect("wml use")
-        .status
-        .success());
-    assert!(wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["inst", "alias", "add", "1", "pk"])
-        .output()
-        .expect("inst alias add")
-        .status
-        .success());
-    assert!(wml_cmd(&secrets_root)
+    // Edit instance config via `wml i s` (Java, memory, Quick Play)
+    let set_out = wml_cmd(&secrets)
         .args(["--dir"])
         .arg(&dir)
         .args([
-            "inst",
-            "set",
-            "pk",
-            "--memory",
-            "3072",
-            "--jvm-args",
-            "-XX:+UseG1GC",
-            "--width",
-            "1600",
-            "--height",
-            "900"
+            "--json",
+            "i",
+            "s",
+            "default",
+            "--java",
+            "21",
+            "--max-memory",
+            "4096",
+            "--qp-server",
+            "mc.example.com:25565",
         ])
         .output()
-        .expect("inst set")
+        .expect("i s");
+    assert!(set_out.status.success(), "stderr: {}", String::from_utf8_lossy(&set_out.stderr));
+    let inst_toml_raw =
+        fs::read_to_string(dir.join("versions").join("fabric-main").join("instance.toml")).unwrap();
+    assert!(inst_toml_raw.contains("selection = \"21\""));
+    assert!(inst_toml_raw.contains("max_memory_mb = 4096"));
+    assert!(inst_toml_raw.contains("qpServerAddress = \"mc.example.com:25565\""));
+
+    // Reset Java to `auto` so `--dry-run` works with whatever system Java is installed
+    assert!(wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["i", "s", "default", "--java", "auto"])
+        .output()
+        .unwrap()
         .status
         .success());
 
-    // 2. Unified `wml i <archive.tar.gz> --into pk` routes directly to archive install!
-    let tgz_path = dir.join("unified.tar.gz");
-    {
-        let f = File::create(&tgz_path).expect("create tgz");
-        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
-        let mut builder = tar::Builder::new(enc);
-        let data = b"unified-ok";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "config/unified.txt", &data[..])
-            .expect("append");
-        builder.finish().expect("finish");
+    // Bare launch shortcut (`wml --dry-run --json`, `wml fm --dry-run --json`, `wml latest --dry-run --json`)
+    for args in [
+        vec!["--json", "--dry-run"],
+        vec!["--json", "fm", "--dry-run"],
+        vec!["--json", "latest", "--dry-run"],
+        vec!["--json", "i", "r", "1", "--dry-run"],
+    ] {
+        let out = wml_cmd(&secrets)
+            .args(["--dir"])
+            .arg(&dir)
+            .args(&args)
+            .output()
+            .expect("dry-run");
+        assert!(
+            out.status.success(),
+            "args {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["module"], "inst");
+        assert_eq!(j["action"], "run");
+        assert_eq!(j["data"]["instance"], "fabric-main");
+        assert_eq!(j["data"]["dry_run"], true);
+        let cmd_args = j["data"]["command_args"].as_array().unwrap();
+        assert!(cmd_args.iter().any(|a| a == "--quickPlayMultiplayer"));
+        assert!(!cmd_args.iter().any(|a| a == "eyJhbGciOiJSUzI1NiJ9.supersecret.jwt"));
     }
-    let unified_i = wml_cmd(&secrets_root)
+
+    // Content 1: Mods (`wml i m a / ls / off / on`)
+    let inst_dir = dir.join("versions").join("fabric-main");
+    let local_jar = tmp.path().join("custom-mod.jar");
+    fs::write(&local_jar, b"fake-local-mod-jar").unwrap();
+    let mod_add = wml_cmd(&secrets)
         .args(["--dir"])
         .arg(&dir)
-        .args(["i"])
-        .arg(&tgz_path)
-        .args(["--into", "pk"])
+        .args(["--json", "i", "m", "a"])
+        .arg(&local_jar)
         .output()
-        .expect("unified wml i archive");
+        .expect("i m a");
+    assert!(mod_add.status.success());
+
+    let mod_off = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "m", "off", "custom-mod"])
+        .output()
+        .expect("i m off");
+    assert!(mod_off.status.success());
+    let mod_on = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "m", "on", "custom-mod"])
+        .output()
+        .expect("i m on");
+    assert!(mod_on.status.success());
+
+    // Also seed one Modrinth-tracked mod so `.mrpack` export tests both `files[]` AND `overrides/`!
+    let tracked_jar = inst_dir.join("mods").join("sodium-fabric.jar");
+    fs::write(&tracked_jar, b"sodium-bytes").unwrap();
+    let tracked_sha = compute_file_sha512(&tracked_jar).unwrap();
+    let mut meta = ModsMetadata::load(&inst_dir.join("mods-meta.json")).unwrap();
+    meta.upsert(ModMetaEntry {
+        filename: "sodium-fabric.jar".into(),
+        source: ModSource::Modrinth,
+        project_id: Some("AANobbMI".into()),
+        slug: Some("sodium".into()),
+        name: Some("Sodium".into()),
+        version_id: Some("v1".into()),
+        version_number: Some("0.6.0".into()),
+        sha512: tracked_sha,
+        sha1: None,
+        download_url: Some("https://cdn.modrinth.com/data/AANobbMI/versions/v1/sodium-fabric.jar".into()),
+        file_size: Some(12),
+    });
+    meta.save(&inst_dir.join("mods-meta.json")).unwrap();
+
+    // Content 2: Servers (`wml i sv a / ls / rm` with `--textures enabled`)
+    let sv_add = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args([
+            "--json",
+            "i",
+            "sv",
+            "a",
+            "Hypixel",
+            "mc.hypixel.net",
+            "--textures",
+            "enabled",
+        ])
+        .output()
+        .expect("i sv a");
+    assert!(sv_add.status.success());
+    let sv_ls = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "sv", "ls"])
+        .output()
+        .expect("i sv ls");
+    let svj: serde_json::Value = serde_json::from_slice(&sv_ls.stdout).unwrap();
+    assert_eq!(svj["data"]["servers"][0]["name"], "Hypixel");
+    assert_eq!(svj["data"]["servers"][0]["accept_textures"], true);
+
+    // Content 3: Worlds (`wml i w ls / in / ex / rm`)
+    let world_dir = inst_dir.join("saves").join("my_world");
+    fs::create_dir_all(&world_dir).unwrap();
+    let level_nbt = NbtTag::Compound(vec![(
+        "Data".into(),
+        NbtTag::Compound(vec![
+            ("LevelName".into(), NbtTag::String("Survival Home".into())),
+            ("GameType".into(), NbtTag::Int(0)),
+            ("Version".into(), NbtTag::Compound(vec![("Name".into(), NbtTag::String("1.21.4".into()))])),
+        ]),
+    )]);
+    let raw_nbt = write_nbt("", &level_nbt).unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&raw_nbt).unwrap();
+    fs::write(world_dir.join("level.dat"), gz.finish().unwrap()).unwrap();
+
+    let w_in = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "w", "in", "my_world"])
+        .output()
+        .expect("i w in");
+    assert!(w_in.status.success());
+    let wj: serde_json::Value = serde_json::from_slice(&w_in.stdout).unwrap();
+    assert_eq!(wj["data"]["world"]["name"], "Survival Home");
+    assert_eq!(wj["data"]["world"]["has_level_dat"], true);
+    assert_eq!(wj["data"]["world"]["file_count"], 1);
+
+    let w_zip = tmp.path().join("world-export.zip");
+    let w_ex = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "w", "ex", "my_world", "-o"])
+        .arg(&w_zip)
+        .output()
+        .expect("i w ex");
+    assert!(w_ex.status.success());
+    assert!(w_zip.is_file());
+
+    // Content 4: Resource packs & Shaders (local zip + local folder)
+    let rp_dir = tmp.path().join("my-rp-folder");
+    fs::create_dir_all(&rp_dir).unwrap();
+    fs::write(rp_dir.join("pack.mcmeta"), b"{}").unwrap();
+    let sh_zip = tmp.path().join("complementary.zip");
+    fs::write(&sh_zip, b"fake-shader").unwrap();
+
+    let rp_add = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "rp", "a"])
+        .arg(&rp_dir)
+        .output()
+        .expect("i rp a");
+    assert!(rp_add.status.success());
+
+    let sh_add = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "sh", "a"])
+        .arg(&sh_zip)
+        .output()
+        .expect("i sh a");
+    assert!(sh_add.status.success());
+
+    // Export standard Modrinth `.mrpack` (`wml i ex`)
+    fs::create_dir_all(inst_dir.join("config")).unwrap();
+    fs::write(inst_dir.join("config").join("mod.toml"), b"ok = true").unwrap();
+    fs::create_dir_all(inst_dir.join("logs")).unwrap();
+    fs::write(inst_dir.join("logs").join("latest.log"), b"ignored").unwrap();
+
+    let mrpack = tmp.path().join("exported.mrpack");
+    let ex_out = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args([
+            "--json",
+            "i",
+            "ex",
+            "1",
+            "-o",
+            &mrpack.display().to_string(),
+            "--name",
+            "Fabric Pack",
+            "--pack-version",
+            "2.0.0",
+            "--summary",
+            "Exported by WML",
+            "--include-local",
+        ])
+        .output()
+        .expect("i ex");
     assert!(
-        unified_i.status.success(),
+        ex_out.status.success(),
         "stderr: {}",
-        String::from_utf8_lossy(&unified_i.stderr)
+        String::from_utf8_lossy(&ex_out.stderr)
     );
-    assert_eq!(
-        fs::read_to_string(inst_dir.join("config").join("unified.txt")).expect("read"),
-        "unified-ok"
-    );
+    let exj: serde_json::Value = serde_json::from_slice(&ex_out.stdout).unwrap();
+    assert_eq!(exj["module"], "inst");
+    assert_eq!(exj["action"], "export");
+    assert_eq!(exj["data"]["indexed_files"], 1);
+    assert!(mrpack.is_file());
 
-    // 3. `wml auth status` / `wml auth ls` AND hidden legacy `wml account status`
-    let auth_st = wml_cmd(&secrets_root)
+    let mut mr_zip = ZipArchive::new(File::open(&mrpack).unwrap()).unwrap();
+    let mut idx_str = String::new();
+    mr_zip
+        .by_name("modrinth.index.json")
+        .unwrap()
+        .read_to_string(&mut idx_str)
+        .unwrap();
+    let idx: serde_json::Value = serde_json::from_str(&idx_str).unwrap();
+    assert_eq!(idx["formatVersion"], 1);
+    assert_eq!(idx["dependencies"]["minecraft"], "1.21.4");
+    assert_eq!(idx["dependencies"]["fabric-loader"], "0.16.10");
+    assert_eq!(idx["files"][0]["path"], "mods/sodium-fabric.jar");
+    assert!(mr_zip.by_name("overrides/config/mod.toml").is_ok());
+    assert!(mr_zip.by_name("overrides/mods/custom-mod.jar").is_ok());
+    assert!(mr_zip.by_name("overrides/logs/latest.log").is_err());
+    assert!(mr_zip.by_name("overrides/saves/my_world/level.dat").is_err());
+
+    // Delete world, server, and instance cleanly
+    assert!(wml_cmd(&secrets)
         .args(["--dir"])
         .arg(&dir)
-        .args(["--json", "auth", "status"])
+        .args(["i", "w", "rm", "my_world", "-f"])
         .output()
-        .expect("auth status");
-    assert!(auth_st.status.success());
-    let auth_json: serde_json::Value = serde_json::from_slice(&auth_st.stdout).expect("json");
-    assert_eq!(auth_json["username"], "CliTester");
-
-    let legacy_acc = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["--json", "account", "status"])
-        .output()
-        .expect("legacy account status");
-    assert!(legacy_acc.status.success());
-
-    // 4. Hidden legacy `wml launch pk --dry-run`, `wml info 1`, `wml select 1`, `wml al ls`, `wml inst rm 1 -y`
-    let legacy_launch = wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["launch", "pk", "--dry-run", "--json"])
-        .output()
-        .expect("legacy launch");
-    assert!(
-        legacy_launch.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&legacy_launch.stderr)
-    );
-    let plan: serde_json::Value = serde_json::from_slice(&legacy_launch.stdout).expect("json");
-    let args = plan["args"].as_array().expect("args");
-    assert!(args.iter().any(|a| a == "-Xmx3072m"));
-    assert!(args.iter().any(|a| a == "-XX:+UseG1GC"));
-
-    assert!(wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["info", "1"])
-        .output()
-        .expect("legacy info")
+        .unwrap()
         .status
         .success());
-    assert!(wml_cmd(&secrets_root)
+    assert!(wml_cmd(&secrets)
         .args(["--dir"])
         .arg(&dir)
-        .args(["select", "1"])
+        .args(["i", "sv", "rm", "1"])
         .output()
-        .expect("legacy select")
+        .unwrap()
         .status
         .success());
-    assert!(wml_cmd(&secrets_root)
+    assert!(wml_cmd(&secrets)
         .args(["--dir"])
         .arg(&dir)
-        .args(["al", "ls"])
+        .args(["i", "rm", "1", "-y"])
         .output()
-        .expect("legacy al ls")
-        .status
-        .success());
-    assert!(wml_cmd(&secrets_root)
-        .args(["--dir"])
-        .arg(&dir)
-        .args(["inst", "rm", "1", "-y"])
-        .output()
-        .expect("inst rm")
+        .unwrap()
         .status
         .success());
     assert!(!inst_dir.exists());
+}
+
+#[test]
+fn wml_core_red_lines_no_i18n_no_clap_no_openssl_no_libdbus_no_hardcoded_client_id() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates_dir = manifest_dir.parent().expect("crates dir");
+    let core_dir = crates_dir.join("wml-core");
+
+    // 1. wml-core Cargo.toml checks
+    let core_toml = fs::read_to_string(core_dir.join("Cargo.toml")).unwrap();
+    for forbidden in ["clap", "indicatif", "openssl", "\"sync-secret-service\"", "libdbus"] {
+        assert!(!core_toml.contains(forbidden), "wml-core must not depend on {forbidden}");
+    }
+
+    // 2. wml-core must NOT have src/i18n.rs
+    assert!(
+        !core_dir.join("src").join("i18n.rs").exists(),
+        "wml-core/src/i18n.rs must be completely removed in v0.5.0"
+    );
+
+    // 3. No hardcoded DEFAULT_MSA_CLIENT_ID anywhere in crates/
+    for entry in walkdir::WalkDir::new(crates_dir).into_iter().flatten() {
+        if entry.file_type().is_file()
+            && entry.path().extension().and_then(|s| s.to_str()) == Some("rs")
+        {
+            if entry.path().ends_with("cli_integration.rs") {
+                continue;
+            }
+            let text = fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(
+                !text.contains("DEFAULT_MSA_CLIENT_ID"),
+                "found forbidden hardcoded constant in {}",
+                entry.path().display()
+            );
+        }
+    }
 }

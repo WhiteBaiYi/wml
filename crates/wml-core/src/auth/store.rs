@@ -13,6 +13,7 @@ use tracing::{debug, warn};
 use crate::auth::Account;
 use crate::config::atomic::{atomic_write_secret_bytes, ensure_secret_dir};
 use crate::error::{Result, WmlError};
+use crate::protocol::CoreNotice;
 
 const KEYRING_SERVICE: &str = "wml";
 const ACCOUNTS_SCHEMA_VERSION: u32 = 1;
@@ -105,8 +106,8 @@ struct EncryptedVaultEnvelope {
 #[derive(Debug, Clone)]
 pub struct SaveAccountOutcome {
     pub backend: CredentialBackend,
-    /// Non-empty the first time WML falls back from OS keyring to the local encrypted vault.
-    pub first_fallback_notice: Option<String>,
+    /// Structured notice emitted the first time WML falls back from OS keyring to the local encrypted vault.
+    pub first_fallback_notice: Option<CoreNotice>,
 }
 
 /// Secure, isolated account & credential store backed by OS keyring with pure-Rust AEAD fallback.
@@ -223,17 +224,10 @@ impl AccountStore {
             && !index.fallback_notice_shown
         {
             index.fallback_notice_shown = true;
-            first_fallback_notice = Some(if crate::i18n::is_zh() {
-                format!(
-                    "系统凭据库不可用，已自动降级为 ChaCha20-Poly1305 加密文件存储（{}），不会明文保存任何令牌。",
-                    self.vault_path().display()
-                )
-            } else {
-                format!(
-                    "System keyring is unavailable; credentials are encrypted with ChaCha20-Poly1305 at '{}' (never stored in plaintext).",
-                    self.vault_path().display()
-                )
-            });
+            first_fallback_notice = Some(
+                CoreNotice::warn("keyring_fallback_encrypted_file")
+                    .with_param("path", self.vault_path().display().to_string()),
+            );
         }
 
         self.save_index(&index)?;
@@ -404,7 +398,7 @@ impl AccountStore {
             .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
             .map_err(|_| {
                 WmlError::Account(
-                    "Failed to decrypt credentials vault; re-authenticate with `wml acc login`"
+                    "Failed to decrypt credentials vault; re-authenticate with `wml auth login`"
                         .into(),
                 )
             })?;

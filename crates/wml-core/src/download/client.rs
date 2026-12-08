@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use crate::error::{Result, WmlError};
-use crate::events::{format_bytes, format_speed, next_task_id, EventSink, ProgressEvent};
+use crate::events::{format_bytes, format_speed, next_task_id, CoreEvent, EventSink};
 
 #[derive(Debug, Clone)]
 pub enum Checksum {
@@ -55,54 +55,18 @@ pub struct BatchDownloadStats {
 }
 
 impl BatchDownloadStats {
-    pub fn format_summary(&self, noun: &str) -> String {
-        let zh = crate::i18n::is_zh();
-        if self.total == 0 {
-            return if zh {
-                format!("{noun}: 无需下载")
-            } else {
-                format!("{noun}: nothing to download")
-            };
-        }
-        if self.downloaded == 0 {
-            if zh {
-                format!("{noun}: 已命中缓存 {} 个（全部就绪）", self.cached)
-            } else {
-                format!("{noun}: {} cached (already up to date)", self.cached)
-            }
-        } else if self.cached == 0 {
-            if zh {
-                format!(
-                    "{noun}: 新下载 {} 个 ({}, {})",
-                    self.downloaded,
-                    format_bytes(self.downloaded_bytes),
-                    format_speed(self.downloaded_bytes, self.elapsed)
-                )
-            } else {
-                format!(
-                    "{noun}: {} downloaded ({}, {})",
-                    self.downloaded,
-                    format_bytes(self.downloaded_bytes),
-                    format_speed(self.downloaded_bytes, self.elapsed)
-                )
-            }
-        } else if zh {
-            format!(
-                "{noun}: 新下载 {} 个 ({}, {}), 复用缓存 {} 个",
-                self.downloaded,
-                format_bytes(self.downloaded_bytes),
-                format_speed(self.downloaded_bytes, self.elapsed),
-                self.cached
-            )
-        } else {
-            format!(
-                "{noun}: {} downloaded ({}, {}), {} cached",
-                self.downloaded,
-                format_bytes(self.downloaded_bytes),
-                format_speed(self.downloaded_bytes, self.elapsed),
-                self.cached
-            )
-        }
+    pub fn to_params(&self, category: &str) -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("category".into(), category.to_string());
+        map.insert("total".into(), self.total.to_string());
+        map.insert("downloaded".into(), self.downloaded.to_string());
+        map.insert("cached".into(), self.cached.to_string());
+        map.insert("bytes".into(), format_bytes(self.downloaded_bytes));
+        map.insert(
+            "speed".into(),
+            format_speed(self.downloaded_bytes, self.elapsed),
+        );
+        map
     }
 }
 
@@ -141,6 +105,102 @@ impl Downloader {
     pub async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
         let text = self.get_text(url).await?;
         serde_json::from_str(&text).map_err(|e| WmlError::json(format!("GET {url}"), e))
+    }
+
+    pub async fn get_json_query<Q: serde::Serialize + ?Sized, T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &Q,
+    ) -> Result<T> {
+        let mut last_err = None;
+        for attempt in 1..=self.max_retries {
+            match self.client.get(url).query(query).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        last_err = Some(WmlError::HttpStatus {
+                            url: url.to_string(),
+                            status: status.as_u16(),
+                        });
+                    } else {
+                        match resp.text().await {
+                            Ok(text) => {
+                                return serde_json::from_str(&text)
+                                    .map_err(|e| WmlError::json(format!("GET {url}"), e));
+                            }
+                            Err(e) => {
+                                last_err = Some(WmlError::Network {
+                                    url: url.to_string(),
+                                    message: e.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(WmlError::Network {
+                        url: url.to_string(),
+                        message: e.to_string(),
+                    });
+                }
+            }
+            if attempt < self.max_retries {
+                let backoff = Duration::from_millis(400 * (1u64 << (attempt - 1)));
+                tokio::time::sleep(backoff).await;
+            }
+        }
+        Err(last_err.unwrap_or_else(|| WmlError::Network {
+            url: url.to_string(),
+            message: "request failed".into(),
+        }))
+    }
+
+    pub async fn post_json<B: serde::Serialize + ?Sized, T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &B,
+    ) -> Result<T> {
+        let mut last_err = None;
+        for attempt in 1..=self.max_retries {
+            match self.client.post(url).json(body).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        last_err = Some(WmlError::HttpStatus {
+                            url: url.to_string(),
+                            status: status.as_u16(),
+                        });
+                    } else {
+                        match resp.text().await {
+                            Ok(text) => {
+                                return serde_json::from_str(&text)
+                                    .map_err(|e| WmlError::json(format!("POST {url}"), e));
+                            }
+                            Err(e) => {
+                                last_err = Some(WmlError::Network {
+                                    url: url.to_string(),
+                                    message: e.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(WmlError::Network {
+                        url: url.to_string(),
+                        message: e.to_string(),
+                    });
+                }
+            }
+            if attempt < self.max_retries {
+                let backoff = Duration::from_millis(400 * (1u64 << (attempt - 1)));
+                tokio::time::sleep(backoff).await;
+            }
+        }
+        Err(last_err.unwrap_or_else(|| WmlError::Network {
+            url: url.to_string(),
+            message: "request failed".into(),
+        }))
     }
 
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
@@ -297,10 +357,12 @@ impl Downloader {
         let total_bytes = resp.content_length();
         let progress_id = sink.map(|s| {
             let id = next_task_id();
-            s.emit(ProgressEvent::FileProgressStart {
-                id,
+            s.emit(CoreEvent::TransferProgress {
+                task_id: id,
                 label: label.to_string(),
+                downloaded_bytes: 0,
                 total_bytes,
+                finished: false,
             });
             id
         });
@@ -321,7 +383,13 @@ impl Downloader {
                 Ok(c) => c,
                 Err(e) => {
                     if let (Some(s), Some(id)) = (sink, progress_id) {
-                        s.emit(ProgressEvent::FileProgressFinish { id });
+                        s.emit(CoreEvent::TransferProgress {
+                            task_id: id,
+                            label: label.to_string(),
+                            downloaded_bytes: written,
+                            total_bytes,
+                            finished: true,
+                        });
                     }
                     return Err(WmlError::Network {
                         url: url.to_string(),
@@ -340,10 +408,12 @@ impl Downloader {
                 .map_err(|e| WmlError::io_path(&part_path, e))?;
             written += chunk.len() as u64;
             if let (Some(s), Some(id)) = (sink, progress_id) {
-                s.emit(ProgressEvent::FileProgressUpdate {
-                    id,
+                s.emit(CoreEvent::TransferProgress {
+                    task_id: id,
+                    label: label.to_string(),
                     downloaded_bytes: written,
                     total_bytes,
+                    finished: false,
                 });
             }
         }
@@ -354,7 +424,13 @@ impl Downloader {
         drop(file);
 
         if let (Some(s), Some(id)) = (sink, progress_id) {
-            s.emit(ProgressEvent::FileProgressFinish { id });
+            s.emit(CoreEvent::TransferProgress {
+                task_id: id,
+                label: label.to_string(),
+                downloaded_bytes: written,
+                total_bytes,
+                finished: true,
+            });
         }
 
         if let Some(cs) = checksum {
@@ -404,10 +480,16 @@ impl Downloader {
         }
 
         let batch_id = next_task_id();
-        sink.emit(ProgressEvent::BatchStart {
-            id: batch_id,
-            title: title.to_string(),
-            total_items: total as u64,
+        let batch_code = title.to_string();
+        sink.emit(CoreEvent::BatchProgress {
+            task_id: batch_id,
+            code: batch_code.clone(),
+            completed: 0,
+            total,
+            downloaded_bytes: 0,
+            current_label: String::new(),
+            cached: false,
+            finished: false,
         });
 
         let completed_count = Arc::new(AtomicUsize::new(0));
@@ -422,6 +504,7 @@ impl Downloader {
             let downloaded_count = downloaded_count.clone();
             let cached_count = cached_count.clone();
             let downloaded_bytes = downloaded_bytes.clone();
+            let batch_code = batch_code.clone();
             async move {
                 let label = task.label.clone();
                 let res = dl.download_file(&task).await;
@@ -440,14 +523,15 @@ impl Downloader {
                 };
                 let completed = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
                 let bytes_so_far = downloaded_bytes.load(Ordering::Relaxed);
-                sink.emit(ProgressEvent::BatchProgress {
-                    id: batch_id,
-                    completed: completed as u64,
-                    total: total as u64,
+                sink.emit(CoreEvent::BatchProgress {
+                    task_id: batch_id,
+                    code: batch_code,
+                    completed,
+                    total,
                     downloaded_bytes: bytes_so_far,
-                    elapsed: started.elapsed(),
                     current_label: label.clone(),
                     cached,
+                    finished: false,
                 });
                 (label, res)
             }
@@ -461,7 +545,18 @@ impl Downloader {
             }
         }
 
-        sink.emit(ProgressEvent::BatchFinish { id: batch_id });
+        drop(results);
+
+        sink.emit(CoreEvent::BatchProgress {
+            task_id: batch_id,
+            code: batch_code,
+            completed: completed_count.load(Ordering::Relaxed),
+            total,
+            downloaded_bytes: downloaded_bytes.load(Ordering::Relaxed),
+            current_label: String::new(),
+            cached: false,
+            finished: true,
+        });
 
         if let Some((first_label, first_err)) = failures.into_iter().next() {
             return Err(WmlError::Network {

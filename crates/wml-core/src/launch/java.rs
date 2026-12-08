@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 use crate::config::{JavaPreference, StoragePaths};
 use crate::download::Downloader;
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, EventSinkExt};
+use crate::events::{params_from, EventSink, EventSinkExt};
 use crate::launch::java_runtime::{
     component_for_major, install_official_java_runtime, list_managed_runtimes,
 };
@@ -180,11 +180,9 @@ pub async fn resolve_java_smart(req: &JavaResolveRequest<'_>) -> Result<JavaRunt
             }
             Err(WmlError::InvalidJava {
                 path: PathBuf::from(format!("java-{target_major}")),
-                reason: if crate::i18n::is_zh() {
-                    format!("未找到 Java {target_major} 运行时；请运行 `wml java install {target_major}` 安装官方运行时或开启 java.auto_download。")
-                } else {
-                    format!("Java {target_major} runtime not found; run `wml java install {target_major}` or enable java.auto_download.")
-                },
+                reason: format!(
+                    "Java {target_major} runtime not found; run `wml java add {target_major}` or enable java.auto_download."
+                ),
             })
         }
         JavaPreference::Auto => {
@@ -220,19 +218,15 @@ pub async fn resolve_java_smart(req: &JavaResolveRequest<'_>) -> Result<JavaRunt
                                     fallback = %compat.path.display(),
                                     "official Java auto-download failed; falling back to local Java"
                                 );
-                                req.sink.warn(if crate::i18n::is_zh() {
-                                    format!(
-                                        "官方 Java ({spec}) 自动下载失败（{err}），已回退使用本机 Java {} ({})",
-                                        compat.raw_version,
-                                        compat.path.display()
-                                    )
-                                } else {
-                                    format!(
-                                        "Auto-download of official Java ({spec}) failed ({err}); falling back to local Java {} ({})",
-                                        compat.raw_version,
-                                        compat.path.display()
-                                    )
-                                });
+                                req.sink.notice_warn(
+                                    "java_auto_download_fallback",
+                                    params_from([
+                                        ("component", spec.to_string()),
+                                        ("error", err.to_string()),
+                                        ("version", compat.raw_version.clone()),
+                                        ("path", compat.path.display().to_string()),
+                                    ]),
+                                );
                                 return Ok(compat);
                             }
                             return Err(err);

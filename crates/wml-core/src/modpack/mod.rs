@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod export;
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,13 +8,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::config::{Config, LauncherState, StoragePaths};
+use crate::config::{CommentLocale, Config, LauncherState, StoragePaths};
 use crate::download::{Checksum, DownloadTask, Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, EventSinkExt, SpinnerGuard};
+use crate::events::{params_from, EventSink, EventSinkExt};
 use crate::loader::{install_instance, InstallRequest};
 use crate::minecraft::{Instance, InstanceRegistry, LoaderKind};
 use crate::modpack::archive::{copy_dir_recursive, extract_archive, safe_extract_path, ArchiveFormat};
+
+pub use export::{export_mrpack, MrpackExportOptions, MrpackExportReport};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModpackInspection {
@@ -130,6 +133,7 @@ pub struct ModpackInstallOptions<'a> {
     pub select_after: bool,
     pub force: bool,
     pub java_override: Option<&'a str>,
+    pub comment_locale: CommentLocale,
 }
 
 /// Inspects an archive (`.mrpack`, `.zip`, `.tar.gz`, `.7z`, etc.) without installing it.
@@ -185,20 +189,8 @@ async fn install_modpack_staged(
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
 ) -> Result<(Instance, Vec<String>)> {
-    sink.next_step("Extracting archive & detecting modpack format");
-    let spin = SpinnerGuard::start(
-        sink,
-        format!(
-            "Unpacking {}...",
-            opts.archive_path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| opts.archive_path.display().to_string())
-        ),
-    );
-    let fmt_res = extract_archive(opts.archive_path, staging);
-    spin.finish();
-    let fmt = fmt_res?;
+    sink.stage(1, 0, "extract_modpack");
+    let fmt = extract_archive(opts.archive_path, staging)?;
     let root = unwrap_single_root_dir(staging);
     info!(
         archive = %opts.archive_path.display(),
@@ -208,7 +200,13 @@ async fn install_modpack_staged(
 
     // 1. Modrinth modpack (`modrinth.index.json`)
     if root.join("modrinth.index.json").is_file() {
-        sink.ok(format!("Detected Modrinth modpack ({} archive)", fmt.as_str()));
+        sink.completed(
+            "modpack_detected",
+            params_from([
+                ("kind", "modrinth".into()),
+                ("format", fmt.as_str().to_string()),
+            ]),
+        );
         return install_modrinth(
             &root, opts, paths, config, state, registry, downloader, mirror, sink,
         )
@@ -217,10 +215,13 @@ async fn install_modpack_staged(
 
     // 2. CurseForge modpack (`manifest.json`)
     if root.join("manifest.json").is_file() {
-        sink.ok(format!(
-            "Detected CurseForge modpack ({} archive)",
-            fmt.as_str()
-        ));
+        sink.completed(
+            "modpack_detected",
+            params_from([
+                ("kind", "curseforge".into()),
+                ("format", fmt.as_str().to_string()),
+            ]),
+        );
         return install_curseforge(
             &root, opts, paths, config, state, registry, downloader, mirror, sink,
         )
@@ -229,10 +230,13 @@ async fn install_modpack_staged(
 
     // 3. MultiMC / Prism Launcher (`mmc-pack.json`)
     if root.join("mmc-pack.json").is_file() {
-        sink.ok(format!(
-            "Detected MultiMC/Prism modpack ({} archive)",
-            fmt.as_str()
-        ));
+        sink.completed(
+            "modpack_detected",
+            params_from([
+                ("kind", "multimc".into()),
+                ("format", fmt.as_str().to_string()),
+            ]),
+        );
         return install_multimc(
             &root, opts, paths, config, state, registry, downloader, mirror, sink,
         )
@@ -240,8 +244,13 @@ async fn install_modpack_staged(
     }
 
     // 4. Generic archive (e.g. `.zip`, `.tar.gz`, `.7z` mod bundle / config / resource archive)
-    sink.set_total_steps(2);
-    sink.ok(format!("Detected generic {} archive", fmt.as_str()));
+    sink.completed(
+        "modpack_detected",
+        params_from([
+            ("kind", "generic".into()),
+            ("format", fmt.as_str().to_string()),
+        ]),
+    );
     let target_name = opts
         .into_instance
         .or(opts.instance_name)
@@ -255,15 +264,17 @@ async fn install_modpack_staged(
 
     let instance = registry.resolve(target_name)?.clone();
     let game_dir = instance.game_dir(paths, config.isolate_versions);
-    sink.next_step(format!("Copying files into instance '{}'", instance.name));
-    let spin = SpinnerGuard::start(sink, "Copying extracted files...");
-    let copied_res = copy_dir_recursive(&root, &game_dir);
-    spin.finish();
-    let copied = copied_res?;
-    sink.ok(format!(
-        "Copied {copied} files into {}",
-        game_dir.display()
-    ));
+    sink.stage_with(
+        2,
+        2,
+        "apply_overrides",
+        params_from([("instance", instance.name.clone())]),
+    );
+    let copied = copy_dir_recursive(&root, &game_dir)?;
+    sink.completed(
+        "overrides_applied",
+        params_from([("count", copied.to_string())]),
+    );
     let warnings = vec![format!(
         "Extracted {} files from generic {} archive into instance '{}'",
         copied,
@@ -297,18 +308,10 @@ async fn install_modrinth(
         .ok_or_else(|| WmlError::Modpack("modrinth.index.json is missing 'minecraft' dependency".into()))?;
 
     let (loader, loader_ver) = resolve_modrinth_loader(&index.dependencies);
-    sink.set_total_steps(1 + crate::loader::install_step_count(loader) + 2);
     let target_name = opts
         .instance_name
         .map(str::to_string)
         .unwrap_or_else(|| sanitize_name(&index.name));
-
-    sink.detail(format!(
-        "Pack '{}' targets Minecraft {} ({})",
-        index.name,
-        mc_version,
-        loader
-    ));
 
     let instance = install_instance(
         &InstallRequest {
@@ -321,6 +324,7 @@ async fn install_modrinth(
             java_override: opts.java_override,
             select_after: opts.select_after,
             force: opts.force,
+            comment_locale: opts.comment_locale,
         },
         paths,
         config,
@@ -360,21 +364,26 @@ async fn install_modrinth(
         });
     }
 
-    sink.next_step(format!("Downloading modpack files ({} files)", tasks.len()));
+    sink.stage_with(
+        0,
+        0,
+        "download_modpack_files",
+        params_from([("count", tasks.len().to_string())]),
+    );
     info!(count = tasks.len(), pack = %index.name, "downloading Modrinth modpack files");
     let stats = downloader
-        .download_many("Downloading modpack", tasks, sink)
+        .download_many("download_modpack_files", tasks, sink)
         .await?;
-    sink.ok(stats.format_summary("Modpack files"));
+    sink.completed("batch_download", stats.to_params("modpack_files"));
 
     // Apply overrides and client-overrides.
-    sink.next_step("Applying modpack overrides");
-    let spin = SpinnerGuard::start(sink, "Copying override configs & files...");
-    let c1 = copy_dir_recursive(&root.join("overrides"), &game_dir);
-    let c2 = c1.and_then(|n| copy_dir_recursive(&root.join("client-overrides"), &game_dir).map(|m| n + m));
-    spin.finish();
-    let total_overrides = c2?;
-    sink.ok(format!("Applied {total_overrides} override files"));
+    sink.stage(0, 0, "apply_overrides");
+    let c1 = copy_dir_recursive(&root.join("overrides"), &game_dir)?;
+    let c2 = copy_dir_recursive(&root.join("client-overrides"), &game_dir)?;
+    sink.completed(
+        "overrides_applied",
+        params_from([("count", (c1 + c2).to_string())]),
+    );
 
     Ok((instance, Vec::new()))
 }
@@ -398,7 +407,6 @@ async fn install_curseforge(
         .map_err(|e| WmlError::json("parsing CurseForge manifest.json", e))?;
 
     let (loader, loader_ver) = resolve_curseforge_loader(&manifest.minecraft.mod_loaders);
-    sink.set_total_steps(1 + crate::loader::install_step_count(loader) + 1);
     let target_name = opts
         .instance_name
         .map(str::to_string)
@@ -415,6 +423,7 @@ async fn install_curseforge(
             java_override: opts.java_override,
             select_after: opts.select_after,
             force: opts.force,
+            comment_locale: opts.comment_locale,
         },
         paths,
         config,
@@ -427,9 +436,12 @@ async fn install_curseforge(
     .await?;
 
     let game_dir = instance.instance_dir(paths);
-    sink.next_step("Applying CurseForge overrides");
+    sink.stage(0, 0, "apply_overrides");
     let copied = copy_dir_recursive(&root.join(&manifest.overrides), &game_dir)?;
-    sink.ok(format!("Applied {copied} override files"));
+    sink.completed(
+        "overrides_applied",
+        params_from([("count", copied.to_string())]),
+    );
 
     let mut warnings = Vec::new();
     let required_files: Vec<&CurseForgeFile> =
@@ -446,7 +458,13 @@ async fn install_curseforge(
             required_files.len(),
             game_dir.join("mods").display()
         );
-        sink.warn(&msg);
+        sink.notice_warn(
+            "curseforge_manual_mods",
+            params_from([
+                ("count", required_files.len().to_string()),
+                ("mods_dir", game_dir.join("mods").display().to_string()),
+            ]),
+        );
         warnings.push(msg);
     }
 
@@ -499,7 +517,6 @@ async fn install_multimc(
 
     let mc_version = mc_version
         .ok_or_else(|| WmlError::Modpack("mmc-pack.json does not specify 'net.minecraft'".into()))?;
-    sink.set_total_steps(1 + crate::loader::install_step_count(loader) + 1);
     let fallback_name = opts
         .archive_path
         .file_stem()
@@ -521,6 +538,7 @@ async fn install_multimc(
             java_override: opts.java_override,
             select_after: opts.select_after,
             force: opts.force,
+            comment_locale: opts.comment_locale,
         },
         paths,
         config,
@@ -533,7 +551,7 @@ async fn install_multimc(
     .await?;
 
     let game_dir = instance.instance_dir(paths);
-    sink.next_step("Copying MultiMC/Prism instance files");
+    sink.stage(0, 0, "apply_overrides");
     let copied = if root.join(".minecraft").is_dir() {
         copy_dir_recursive(&root.join(".minecraft"), &game_dir)?
     } else if root.join("minecraft").is_dir() {
@@ -541,7 +559,10 @@ async fn install_multimc(
     } else {
         0
     };
-    sink.ok(format!("Copied {copied} instance files"));
+    sink.completed(
+        "overrides_applied",
+        params_from([("count", copied.to_string())]),
+    );
 
     Ok((instance, Vec::new()))
 }

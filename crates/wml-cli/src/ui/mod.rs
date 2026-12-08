@@ -1,3 +1,2 @@
 pub mod progress;
-
-pub use progress::TerminalEventSink;
+pub mod style;

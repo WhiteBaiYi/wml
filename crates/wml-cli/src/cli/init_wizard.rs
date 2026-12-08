@@ -1,14 +1,15 @@
 use std::io::{self, IsTerminal, Write};
 
 use wml_core::auth::{login_microsoft_device_code, resolve_client_id};
-use wml_core::config::Config;
+use wml_core::cfg::{CommentLocale, Config, LanguageSetting};
 use wml_core::error::{Result, WmlError};
-use wml_core::i18n::{
-    detect_system_language, is_zh, resolve_language, set_language, Language, LanguageSetting,
-};
-use wml_core::launch::{discover_all_javas, install_official_java_runtime, JavaSource};
+use wml_core::java::{discover_all_javas, install_official_java_runtime, JavaSource};
 
 use crate::cli::AppContext;
+use crate::i18n::{
+    current_language, detect_system_language, is_zh, resolve_language, set_language, Language,
+};
+use crate::render::render_notice;
 
 /// Returns true when we should automatically launch the first-run setup wizard.
 pub fn should_auto_run_init_wizard(
@@ -35,7 +36,7 @@ pub async fn run_init_wizard(ctx: &mut AppContext, force: bool) -> Result<()> {
     if config_path.exists() && !force {
         if !io::stdin().is_terminal() {
             return Err(WmlError::Config(if is_zh() {
-                "配置文件已存在；在非交互模式下请使用 `wml init --force` 覆盖。".into()
+                "配置文件已存在；在非交互模式下请使用 `wml cfg init --force` 覆盖。".into()
             } else {
                 "Configuration already exists; pass `--force` to overwrite in non-interactive mode."
                     .into()
@@ -58,20 +59,8 @@ pub async fn run_init_wizard(ctx: &mut AppContext, force: bool) -> Result<()> {
     }
 
     if !io::stdin().is_terminal() {
-        let lang = ctx.resolved.language;
-        ctx.config.save_with_comments(&config_path, lang)?;
-        if ctx.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "initialized": true,
-                    "config_file": config_path,
-                    "language": ctx.config.language,
-                    "isolate_versions": ctx.config.isolate_versions,
-                    "java_auto_download": ctx.config.java.auto_download,
-                })
-            );
-        }
+        let locale: CommentLocale = current_language().into();
+        ctx.config.save_with_comments(&config_path, locale)?;
         return Ok(());
     }
 
@@ -199,9 +188,9 @@ pub async fn run_init_wizard(ctx: &mut AppContext, force: bool) -> Result<()> {
                         }
                         Err(err) => {
                             if effective_lang == Language::Zh {
-                                eprintln!("   下载官方 Java 未完成（{err}），你稍后可运行 `wml java install 21` 重试。");
+                                eprintln!("   下载官方 Java 未完成（{err}），你稍后可运行 `wml java add 21` 重试。");
                             } else {
-                                eprintln!("   Java download skipped ({err}); you can run `wml java install 21` later.");
+                                eprintln!("   Java download skipped ({err}); you can run `wml java add 21` later.");
                             }
                         }
                     }
@@ -218,10 +207,11 @@ pub async fn run_init_wizard(ctx: &mut AppContext, force: bool) -> Result<()> {
     new_cfg.isolate_versions = isolate_versions;
     new_cfg.java.selection = chosen_java_selection;
     new_cfg.java.auto_download = false;
-    new_cfg.save_with_comments(&config_path, effective_lang)?;
+    new_cfg.save_with_comments(&config_path, effective_lang.into())?;
 
     ctx.config = new_cfg;
-    ctx.resolved.language = resolve_language(None, ctx.env.lang, ctx.config.language);
+    ctx.resolved.language_setting = ctx.config.language;
+    set_language(resolve_language(None, ctx.env.lang, ctx.config.language));
     ctx.resolved.isolate_versions = ctx.config.isolate_versions;
     ctx.resolved.java_auto_download = ctx.config.java.auto_download;
 
@@ -254,7 +244,7 @@ pub async fn run_init_wizard(ctx: &mut AppContext, force: bool) -> Result<()> {
                     Ok(account) => {
                         let outcome = ctx.accounts.save_account(&account)?;
                         if let Some(notice) = outcome.first_fallback_notice {
-                            eprintln!("! {notice}");
+                            eprintln!("! {}", render_notice(&notice));
                         }
                         ctx.state.selected_account = Some(account.username.clone());
                         ctx.state.save(&ctx.paths.state_file())?;
@@ -288,9 +278,9 @@ pub async fn run_init_wizard(ctx: &mut AppContext, force: bool) -> Result<()> {
             }
         }
     } else if effective_lang == Language::Zh {
-        eprintln!("初始化完成！你可随时运行 `wml auth login` 登录账号，或运行 `wml i latest --select` 安装游戏。\n");
+        eprintln!("初始化完成！你可随时运行 `wml auth login` 登录账号，或运行 `wml inst add latest --select` 安装游戏。\n");
     } else {
-        eprintln!("Setup complete! Run `wml auth login` anytime to sign in, or `wml i latest --select` to install.\n");
+        eprintln!("Setup complete! Run `wml auth login` anytime to sign in, or `wml inst add latest --select` to install.\n");
     }
 
     Ok(())

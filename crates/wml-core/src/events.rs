@@ -1,184 +1,87 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub use crate::protocol::{CoreEvent, CoreNotice, LogStream, NoticeLevel};
+
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Allocates a unique task identifier for progress spinners, file bars, and batch downloads.
+/// Allocates a unique task identifier for transfer and batch progress events.
 pub fn next_task_id() -> u64 {
     NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GameOutputStream {
-    Stdout,
-    Stderr,
-}
-
-/// UI-agnostic structured events emitted by `wml-core` operations.
-///
-/// CLI, TUI, or GUI frontends implement [`EventSink`] to render these events however they wish.
-#[derive(Debug, Clone)]
-pub enum ProgressEvent {
-    Header {
-        title: String,
-    },
-    SetTotalSteps {
-        total: usize,
-    },
-    Step {
-        title: String,
-    },
-    Ok {
-        message: String,
-    },
-    Detail {
-        message: String,
-    },
-    Warn {
-        message: String,
-    },
-    Finish {
-        summary: String,
-    },
-    SpinnerStart {
-        id: u64,
-        message: String,
-    },
-    SpinnerFinish {
-        id: u64,
-    },
-    FileProgressStart {
-        id: u64,
-        label: String,
-        total_bytes: Option<u64>,
-    },
-    FileProgressUpdate {
-        id: u64,
-        downloaded_bytes: u64,
-        total_bytes: Option<u64>,
-    },
-    FileProgressFinish {
-        id: u64,
-    },
-    BatchStart {
-        id: u64,
-        title: String,
-        total_items: u64,
-    },
-    BatchProgress {
-        id: u64,
-        completed: u64,
-        total: u64,
-        downloaded_bytes: u64,
-        elapsed: Duration,
-        current_label: String,
-        cached: bool,
-    },
-    BatchFinish {
-        id: u64,
-    },
-    DeviceCodePrompt {
-        verification_uri: String,
-        user_code: String,
-    },
-    GameLaunching {
-        instance: String,
-        minecraft_version: String,
-        loader: String,
-        java_major: u32,
-    },
-    GameOutput {
-        stream: GameOutputStream,
-        line: String,
-    },
-}
-
-/// Callback sink implemented by frontends (CLI, TUI, GUI, tests) to consume core progress events.
+/// Callback sink implemented by frontends (CLI, TUI, GUI, tests) to consume structured [`CoreEvent`]s.
 pub trait EventSink: Send + Sync {
-    fn emit(&self, event: ProgressEvent);
+    fn emit(&self, event: CoreEvent);
 }
 
-/// Ergonomic helper methods available on any [`EventSink`] (including `&dyn EventSink`).
+/// Ergonomic helpers on any [`EventSink`] for emitting structured protocol events.
 pub trait EventSinkExt: EventSink {
-    fn header(&self, title: impl Into<String>) {
-        self.emit(ProgressEvent::Header {
-            title: title.into(),
+    fn stage(&self, step: usize, total: usize, code: impl Into<String>) {
+        self.emit(CoreEvent::StageStarted {
+            step,
+            total,
+            code: code.into(),
+            params: BTreeMap::new(),
         });
     }
 
-    fn set_total_steps(&self, total: usize) {
-        self.emit(ProgressEvent::SetTotalSteps { total });
-    }
-
-    fn next_step(&self, title: impl Into<String>) {
-        self.emit(ProgressEvent::Step {
-            title: title.into(),
+    fn stage_with(
+        &self,
+        step: usize,
+        total: usize,
+        code: impl Into<String>,
+        params: BTreeMap<String, String>,
+    ) {
+        self.emit(CoreEvent::StageStarted {
+            step,
+            total,
+            code: code.into(),
+            params,
         });
     }
 
-    fn ok(&self, message: impl Into<String>) {
-        self.emit(ProgressEvent::Ok {
-            message: message.into(),
+    fn completed(&self, code: impl Into<String>, params: BTreeMap<String, String>) {
+        self.emit(CoreEvent::ItemCompleted {
+            code: code.into(),
+            params,
         });
     }
 
-    fn detail(&self, message: impl Into<String>) {
-        self.emit(ProgressEvent::Detail {
-            message: message.into(),
-        });
+    fn notice_info(&self, code: impl Into<String>, params: BTreeMap<String, String>) {
+        self.emit(CoreEvent::Notice(CoreNotice {
+            level: NoticeLevel::Info,
+            code: code.into(),
+            params,
+        }));
     }
 
-    fn warn(&self, message: impl Into<String>) {
-        self.emit(ProgressEvent::Warn {
-            message: message.into(),
-        });
+    fn notice_warn(&self, code: impl Into<String>, params: BTreeMap<String, String>) {
+        self.emit(CoreEvent::Notice(CoreNotice {
+            level: NoticeLevel::Warning,
+            code: code.into(),
+            params,
+        }));
     }
 
-    fn finish(&self, summary: impl Into<String>) {
-        self.emit(ProgressEvent::Finish {
-            summary: summary.into(),
+    fn finished(&self, code: impl Into<String>, params: BTreeMap<String, String>) {
+        self.emit(CoreEvent::Finished {
+            code: code.into(),
+            params,
         });
     }
 }
 
 impl<T: EventSink + ?Sized> EventSinkExt for T {}
 
-/// RAII guard for an active spinner event; automatically emits [`ProgressEvent::SpinnerFinish`] on drop.
-pub struct SpinnerGuard<'a> {
-    sink: &'a dyn EventSink,
-    id: u64,
-    finished: bool,
-}
-
-impl<'a> SpinnerGuard<'a> {
-    pub fn start(sink: &'a dyn EventSink, message: impl Into<String>) -> Self {
-        let id = next_task_id();
-        sink.emit(ProgressEvent::SpinnerStart {
-            id,
-            message: message.into(),
-        });
-        Self {
-            sink,
-            id,
-            finished: false,
-        }
+/// Helper to build a `BTreeMap<String, String>` concisely for structured events.
+pub fn params_from<const N: usize>(pairs: [(&str, String); N]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in pairs {
+        map.insert(k.to_string(), v);
     }
-
-    pub fn finish(mut self) {
-        if !self.finished {
-            self.sink.emit(ProgressEvent::SpinnerFinish { id: self.id });
-            self.finished = true;
-        }
-    }
-}
-
-impl Drop for SpinnerGuard<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.sink.emit(ProgressEvent::SpinnerFinish { id: self.id });
-            self.finished = true;
-        }
-    }
+    map
 }
 
 /// No-op [`EventSink`] suitable for silent mode, JSON output, and unit tests.
@@ -186,7 +89,7 @@ impl Drop for SpinnerGuard<'_> {
 pub struct NullEventSink;
 
 impl EventSink for NullEventSink {
-    fn emit(&self, _event: ProgressEvent) {}
+    fn emit(&self, _event: CoreEvent) {}
 }
 
 /// Formats a byte count into a clean human-readable string (`1.42 KiB`, `27.4 MiB`, etc.).

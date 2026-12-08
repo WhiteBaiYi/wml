@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 use crate::config::{atomic_write_str, StoragePaths};
 use crate::download::{Checksum, DownloadTask, Downloader};
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, EventSinkExt, SpinnerGuard};
+use crate::events::{params_from, EventSink, EventSinkExt};
 use crate::launch::java::{probe_java, JavaRuntime};
 
 /// Official Mojang Java Runtime manifest endpoint (strictly official, zero third-party mirrors).
@@ -233,80 +233,47 @@ pub async fn install_official_java_runtime(
     sink: &dyn EventSink,
 ) -> Result<(ManagedRuntimeRecord, JavaRuntime)> {
     let component = resolve_component_for_spec(spec)?;
-    let zh = crate::i18n::is_zh();
 
-    sink.next_step(if zh {
-        format!("获取 Mojang 官方 Java 运行时清单 ({component})")
-    } else {
-        format!("Fetching official Mojang Java runtime manifest ({component})")
-    });
-    let spin = SpinnerGuard::start(
-        sink,
-        if zh {
-            "正在获取官方 Java 运行时清单...".to_string()
-        } else {
-            "Fetching official Java runtime catalog...".to_string()
-        },
+    sink.stage_with(
+        1,
+        3,
+        "fetch_java_catalog",
+        params_from([("component", component.clone())]),
     );
-    let products_res: Result<JavaRuntimeProducts> =
-        downloader.get_json(MOJANG_JAVA_RUNTIMES_URL).await;
-    spin.finish();
-    let products = products_res?;
+    let products: JavaRuntimeProducts = downloader.get_json(MOJANG_JAVA_RUNTIMES_URL).await?;
 
     let platform_keys = current_mojang_platform_keys();
     let (platform, release) =
         select_release_for_platform(&products, &component, platform_keys).ok_or_else(|| {
-            WmlError::Config(if zh {
-                format!(
-                    "Mojang 官方清单中未找到适用于当前平台 ({}/{}) 的 Java 组件 '{}'。请安装对应版本的系统 JDK 并通过 `instance.toml` 或 `--java` 指定。",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH,
-                    component
-                )
-            } else {
-                format!(
-                    "Official Mojang runtime catalog has no '{component}' package for {}/{}. Install a local JDK and configure it via `instance.toml` or `--java`.",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                )
-            })
+            WmlError::Config(format!(
+                "Official Mojang runtime catalog has no '{component}' package for {}/{}. Install a local JDK and configure it via `instance.toml` or `--java`.",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
         })?;
 
-    sink.ok(if zh {
-        format!(
-            "已解析官方运行时 {} ({}, 平台: {})",
-            component, release.version.name, platform
-        )
-    } else {
-        format!(
-            "Resolved official runtime {} ({}, platform: {})",
-            component, release.version.name, platform
-        )
-    });
+    sink.completed(
+        "java_runtime_resolved",
+        params_from([
+            ("component", component.clone()),
+            ("version", release.version.name.clone()),
+            ("platform", platform.clone()),
+        ]),
+    );
 
     // Fetch file manifest (and verify its SHA1 via cache download)
     let manifest_cache = paths
         .cache_dir
         .join("java-manifests")
         .join(format!("{platform}-{component}-{}.json", release.manifest.sha1));
-    let m_spin = SpinnerGuard::start(
-        sink,
-        if zh {
-            format!("正在下载 {component} 文件清单...")
-        } else {
-            format!("Fetching file manifest for {component}...")
-        },
-    );
-    let m_dl_res = downloader
+    downloader
         .download_file(&DownloadTask {
             urls: vec![release.manifest.url.clone()],
             dest: manifest_cache.clone(),
             checksum: Some(Checksum::Sha1(release.manifest.sha1.clone())),
             label: format!("java-manifest:{component}"),
         })
-        .await;
-    m_spin.finish();
-    m_dl_res?;
+        .await?;
 
     let manifest_text =
         fs::read_to_string(&manifest_cache).map_err(|e| WmlError::io_path(&manifest_cache, e))?;
@@ -351,31 +318,19 @@ pub async fn install_official_java_runtime(
         }
     }
 
-    sink.next_step(if zh {
-        format!(
-            "下载并校验官方 Java 运行时 ({} 个文件)",
-            download_tasks.len()
-        )
-    } else {
-        format!(
-            "Downloading & verifying official Java runtime ({} files)",
-            download_tasks.len()
-        )
-    });
+    sink.stage_with(
+        2,
+        3,
+        "download_java_runtime",
+        params_from([("count", download_tasks.len().to_string())]),
+    );
     let stats = downloader
-        .download_many(
-            crate::i18n::tr("Downloading Java runtime", "下载 Java 运行时"),
-            download_tasks,
-            sink,
-        )
+        .download_many("download_java_runtime", download_tasks, sink)
         .await?;
-    sink.ok(stats.format_summary(crate::i18n::tr("Java runtime", "Java 运行时")));
+    sink.completed("batch_download", stats.to_params("java_runtime"));
 
     // Apply executable permissions on Unix and create symlinks.
-    sink.next_step(crate::i18n::tr(
-        "Finalizing Java runtime permissions & links",
-        "配置 Java 运行时权限与符号链接",
-    ));
+    sink.stage(3, 3, "finalize_java_runtime");
     apply_executable_bits(&executable_paths)?;
     apply_runtime_links(&links)?;
 
@@ -405,21 +360,14 @@ pub async fn install_official_java_runtime(
         path = %probed.path.display(),
         "installed official Mojang Java runtime"
     );
-    sink.ok(if zh {
-        format!(
-            "官方 Java 运行时 '{}' (Java {}) 已就绪: {}",
-            record.component,
-            probed.raw_version,
-            probed.path.display()
-        )
-    } else {
-        format!(
-            "Official Java runtime '{}' (Java {}) ready at {}",
-            record.component,
-            probed.raw_version,
-            probed.path.display()
-        )
-    });
+    sink.finished(
+        "java_runtime_ready",
+        params_from([
+            ("component", record.component.clone()),
+            ("version", probed.raw_version.clone()),
+            ("path", probed.path.display().to_string()),
+        ]),
+    );
 
     Ok((record, probed))
 }
@@ -429,11 +377,9 @@ pub fn remove_managed_runtime(paths: &StoragePaths, spec: &str) -> Result<(Strin
     let component = resolve_component_for_spec(spec)?;
     let target_dir = paths.runtimes_dir().join(&component);
     if !target_dir.exists() {
-        return Err(WmlError::Config(if crate::i18n::is_zh() {
-            format!("未找到已托管的官方 Java 运行时 '{component}'。")
-        } else {
-            format!("Managed Java runtime '{component}' is not installed.")
-        }));
+        return Err(WmlError::Config(format!(
+            "Managed Java runtime '{component}' is not installed."
+        )));
     }
     fs::remove_dir_all(&target_dir).map_err(|e| WmlError::io_path(&target_dir, e))?;
     Ok((component, target_dir))

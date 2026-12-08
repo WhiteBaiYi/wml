@@ -27,7 +27,7 @@ pub struct AssetObject {
     pub size: u64,
 }
 
-use crate::events::{EventSink, EventSinkExt, SpinnerGuard};
+use crate::events::{params_from, EventSink, EventSinkExt};
 
 /// Downloads the asset index and all asset objects for the given version.
 /// Also handles legacy `virtual` and pre-1.6 `map_to_resources` mappings.
@@ -40,7 +40,7 @@ pub async fn ensure_assets(
     sink: &dyn EventSink,
 ) -> Result<AssetIndexDocument> {
     let Some(asset_index) = &version.asset_index else {
-        sink.detail("No asset index required for this version");
+        sink.notice_info("assets_not_required", Default::default());
         return Ok(AssetIndexDocument {
             objects: HashMap::new(),
             r#virtual: false,
@@ -58,17 +58,14 @@ pub async fn ensure_assets(
         urls.push(asset_index.url.clone());
     }
 
-    let idx_spin = SpinnerGuard::start(sink, format!("Fetching asset index {}...", asset_index.id));
-    let idx_res = downloader
+    downloader
         .download_file(&DownloadTask {
             urls,
             dest: index_path.clone(),
             checksum: Some(Checksum::Sha1(asset_index.sha1.clone())),
             label: format!("asset-index:{}", asset_index.id),
         })
-        .await;
-    idx_spin.finish();
-    idx_res?;
+        .await?;
 
     let content =
         fs::read_to_string(&index_path).map_err(|e| WmlError::io_path(&index_path, e))?;
@@ -103,37 +100,24 @@ pub async fn ensure_assets(
     }
 
     info!(count = tasks.len(), index = %asset_index.id, "ensuring Minecraft assets");
-    sink.detail(format!(
-        "Asset index '{}' references {} unique objects",
-        asset_index.id,
-        tasks.len()
-    ));
-    let stats = downloader
-        .download_many("Downloading assets", tasks, sink)
-        .await?;
-    sink.ok(stats.format_summary("Assets"));
+    let stats = downloader.download_many("download_assets", tasks, sink).await?;
+    sink.completed("batch_download", stats.to_params("assets"));
 
     if doc.r#virtual || asset_index.id == "legacy" {
         let virtual_root = paths.asset_virtual_dir().join(&asset_index.id);
-        let spin = SpinnerGuard::start(sink, "Mapping legacy virtual assets...");
-        let res = materialize_mapped_assets(&objects_dir, &virtual_root, &doc.objects);
-        spin.finish();
-        res?;
-        sink.ok(format!(
-            "Mapped legacy virtual assets to {}",
-            virtual_root.display()
-        ));
+        materialize_mapped_assets(&objects_dir, &virtual_root, &doc.objects)?;
+        sink.completed(
+            "mapped_virtual_assets",
+            params_from([("path", virtual_root.display().to_string())]),
+        );
     }
     if doc.map_to_resources || asset_index.id == "pre-1.6" {
         let resources_root = game_dir.join("resources");
-        let spin = SpinnerGuard::start(sink, "Mapping pre-1.6 resources...");
-        let res = materialize_mapped_assets(&objects_dir, &resources_root, &doc.objects);
-        spin.finish();
-        res?;
-        sink.ok(format!(
-            "Mapped pre-1.6 resources to {}",
-            resources_root.display()
-        ));
+        materialize_mapped_assets(&objects_dir, &resources_root, &doc.objects)?;
+        sink.completed(
+            "mapped_pre16_resources",
+            params_from([("path", resources_root.display().to_string())]),
+        );
     }
 
     Ok(doc)

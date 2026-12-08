@@ -1,724 +1,929 @@
 use std::path::PathBuf;
 
-use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
-use wml_core::i18n::LanguageSetting;
-use wml_core::minecraft::{LoaderKind, VersionFilter};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use wml_core::cfg::LanguageSetting;
+use wml_core::inst::LoaderKind;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliLanguageSetting {
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliLanguage {
     Auto,
     Zh,
     En,
 }
 
-impl From<CliLanguageSetting> for LanguageSetting {
-    fn from(value: CliLanguageSetting) -> Self {
+impl From<CliLanguage> for LanguageSetting {
+    fn from(value: CliLanguage) -> Self {
         match value {
-            CliLanguageSetting::Auto => Self::Auto,
-            CliLanguageSetting::Zh => Self::Zh,
-            CliLanguageSetting::En => Self::En,
+            CliLanguage::Auto => Self::Auto,
+            CliLanguage::Zh => Self::Zh,
+            CliLanguage::En => Self::En,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
-pub enum CliLoaderKind {
-    #[default]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliLoader {
     Vanilla,
     Fabric,
     Quilt,
     Forge,
-    #[value(name = "neoforge", alias = "neo-forge")]
-    NeoForge,
+    Neoforge,
 }
 
-impl From<CliLoaderKind> for LoaderKind {
-    fn from(value: CliLoaderKind) -> Self {
+impl From<CliLoader> for LoaderKind {
+    fn from(value: CliLoader) -> Self {
         match value {
-            CliLoaderKind::Vanilla => Self::Vanilla,
-            CliLoaderKind::Fabric => Self::Fabric,
-            CliLoaderKind::Quilt => Self::Quilt,
-            CliLoaderKind::Forge => Self::Forge,
-            CliLoaderKind::NeoForge => Self::NeoForge,
+            CliLoader::Vanilla => Self::Vanilla,
+            CliLoader::Fabric => Self::Fabric,
+            CliLoader::Quilt => Self::Quilt,
+            CliLoader::Forge => Self::Forge,
+            CliLoader::Neoforge => Self::NeoForge,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
-pub enum CliVersionFilter {
-    #[default]
-    Release,
-    Snapshot,
-    #[value(name = "old_beta", alias = "old-beta")]
-    OldBeta,
-    #[value(name = "old_alpha", alias = "old-alpha")]
-    OldAlpha,
-    All,
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliTexturePolicy {
+    Prompt,
+    Enabled,
+    Disabled,
 }
 
-impl From<CliVersionFilter> for VersionFilter {
-    fn from(value: CliVersionFilter) -> Self {
-        match value {
-            CliVersionFilter::Release => Self::Release,
-            CliVersionFilter::Snapshot => Self::Snapshot,
-            CliVersionFilter::OldBeta => Self::OldBeta,
-            CliVersionFilter::OldAlpha => Self::OldAlpha,
-            CliVersionFilter::All => Self::All,
+impl CliTexturePolicy {
+    pub fn to_accept_textures(self) -> Option<bool> {
+        match self {
+            Self::Prompt => None,
+            Self::Enabled => Some(true),
+            Self::Disabled => Some(false),
         }
     }
 }
 
+/// Shared launch flags used by both `wml [TARGET]` and `wml inst run [TARGET]`.
+#[derive(Debug, Args, Default, Clone)]
+pub struct LaunchArgs {
+    /// Override Java executable path or major version (e.g. 21 or /path/to/java)
+    #[arg(short = 'j', long = "java", value_name = "SPEC")]
+    pub java: Option<String>,
+
+    /// Maximum JVM heap memory in MiB (e.g. 4096)
+    #[arg(short = 'm', long = "max-memory", value_name = "MB")]
+    pub max_memory: Option<u32>,
+
+    /// Disable per-instance version isolation for this launch
+    #[arg(long = "no-isolate")]
+    pub no_isolate: bool,
+
+    /// Stream live Minecraft stdout/stderr to the terminal
+    #[arg(long = "with-log", conflicts_with = "no_log")]
+    pub with_log: bool,
+
+    /// Suppress live Minecraft stdout/stderr (logs are still saved to file)
+    #[arg(long = "no-log", conflicts_with = "with_log")]
+    pub no_log: bool,
+
+    /// Print the resolved launch command without spawning Minecraft
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+/// WML — Cross-platform pure-Rust CLI Minecraft launcher.
 #[derive(Debug, Parser)]
 #[command(
     name = "wml",
     version,
-    about = "WML - Cross-platform command-line game launcher",
-    after_help = "Examples:\n  wml                                     Launch default instance (or show help)\n  wml auth login                          Sign in with Microsoft account & verify ownership\n  wml 1                                   Launch instance #1 by numeric ID\n  wml nf --with-log                       Launch instance by alias 'nf' with live logs\n  wml i -s                                List recent official Minecraft releases\n  wml i -s 26.2 -l fabric --limit 5       Search Fabric versions for Minecraft 26.2\n  wml i 1.21.4 -l neoforge -a nf --select Install NeoForge 1.21.4 with alias 'nf' as default\n  wml i pack.mrpack -a pack --select      Install a local modpack (.mrpack/.zip/.tar.gz/.7z)\n  wml ls                                  List locally installed instances\n  wml use 1                               Set instance #1 as the default\n  wml inst set 1 --java 21 --memory 4096  Configure per-instance Java & memory\n  wml java ls                             Inspect local and WML-managed Java runtimes\n  wml log export                          Export a standardized diagnostic .zip bundle",
-    subcommand_precedence_over_arg = true
+    about = "WML — Cross-platform pure-Rust CLI Minecraft launcher",
+    subcommand_negates_reqs = true,
+    disable_help_subcommand = true
 )]
 pub struct Cli {
-    /// Interface language override
-    #[arg(
-        long = "lang",
-        env = "WML_LANG",
-        global = true,
-        value_enum,
-        help_heading = "Global Options"
-    )]
-    pub lang: Option<CliLanguageSetting>,
+    /// Override UI language (auto | zh | en)
+    #[arg(long = "lang", value_enum, global = true, value_name = "LANG")]
+    pub lang: Option<CliLanguage>,
 
-    /// Override storage root directory (Windows: ./.wml; Linux: XDG dirs)
-    #[arg(
-        short = 'd',
-        long = "dir",
-        env = "WML_DIR",
-        global = true,
-        value_name = "PATH",
-        help_heading = "Global Options"
-    )]
+    /// Override WML data directory (default: .\.wml on Windows, XDG on Linux/macOS)
+    #[arg(short = 'd', long = "dir", global = true, value_name = "PATH")]
     pub dir: Option<PathBuf>,
 
-    /// Output machine-readable JSON to stdout where supported
-    #[arg(long = "json", global = true, help_heading = "Global Options")]
+    /// Emit machine-readable JSON (direct CoreResponse / CoreError serialization)
+    #[arg(long = "json", global = true)]
     pub json: bool,
 
-    /// Suppress progress bars and non-essential stderr messages
-    #[arg(
-        short = 'q',
-        long = "quiet",
-        global = true,
-        help_heading = "Global Options"
-    )]
+    /// Suppress non-essential output
+    #[arg(short = 'q', long = "quiet", global = true)]
     pub quiet: bool,
 
-    /// Increase diagnostic verbosity (-v for info, -vv for debug)
-    #[arg(
-        short = 'v',
-        long = "verbose",
-        global = true,
-        action = ArgAction::Count,
-        help_heading = "Global Options"
-    )]
+    /// Increase log verbosity (-v, -vv)
+    #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,
 
-    /// Disable ANSI colored output
-    #[arg(
-        long = "no-color",
-        env = "NO_COLOR",
-        global = true,
-        help_heading = "Global Options"
-    )]
+    /// Disable ANSI terminal colors
+    #[arg(long = "no-color", global = true)]
     pub no_color: bool,
 
+    /// Bare launch shortcut target (ID, name, alias, default, or latest)
+    #[arg(value_name = "TARGET", hide = true)]
+    pub target: Option<String>,
+
     #[command(flatten)]
-    pub quick_launch: LaunchArgs,
+    pub launch: LaunchArgs,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
 
-#[derive(Debug, Clone, Default, Args)]
-pub struct LaunchArgs {
-    /// Instance name, alias, or numeric ID to launch (defaults to selected instance)
-    #[arg(value_name = "INSTANCE|ID|ALIAS")]
-    pub instance: Option<String>,
-
-    /// Stream live game stdout/stderr to the terminal while running
-    #[arg(long = "with-log", help_heading = "Launch Options")]
-    pub with_log: bool,
-
-    /// Disable live game log streaming even if enabled in config
-    #[arg(
-        long = "no-log",
-        conflicts_with = "with_log",
-        help_heading = "Launch Options"
-    )]
-    pub no_log: bool,
-
-    /// Explicit Java executable path, major version (e.g. 8/17/21), or 'auto' for this run
-    #[arg(long = "java", value_name = "PATH|MAJOR|auto", help_heading = "Launch Options")]
-    pub java: Option<String>,
-
-    /// Maximum JVM heap memory in MiB for this run
-    #[arg(
-        short = 'm',
-        long = "memory",
-        value_name = "MB",
-        help_heading = "Launch Options"
-    )]
-    pub memory: Option<u32>,
-
-    /// Run in shared root data directory instead of isolated instance directory
-    #[arg(long = "no-isolate", help_heading = "Launch Options")]
-    pub no_isolate: bool,
-
-    /// Print the resolved Java command and arguments (tokens redacted) without starting the game
-    #[arg(long = "dry-run", help_heading = "Launch Options")]
-    pub dry_run: bool,
-}
-
-impl LaunchArgs {
-    pub fn has_explicit_launch_flags(&self) -> bool {
-        self.instance.is_some()
-            || self.with_log
-            || self.no_log
-            || self.java.is_some()
-            || self.memory.is_some()
-            || self.no_isolate
-            || self.dry_run
-    }
-}
-
+/// Top-level 2-group × 6-module command tree (no legacy compatibility commands).
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    // ── Group 1: Play ────────────────────────────────────────────────────────
-    /// Launch default or specified instance (by name, alias, or numeric ID)
-    #[command(visible_alias = "r", aliases = ["launch", "start"])]
-    Run(LaunchArgs),
-
-    /// Install a Minecraft version/modpack, or search remote versions with `-s`
-    #[command(visible_alias = "i", alias = "add")]
-    Install {
-        /// Minecraft version ID (e.g. 1.21.4, 26.2, latest), search keyword (with `-s`), or local archive
-        #[arg(value_name = "VERSION|ARCHIVE")]
-        target: Option<String>,
-
-        /// Search remote Minecraft versions (default: vanilla releases) or loader versions (with `-l`)
-        #[arg(short = 's', long = "search")]
-        search: bool,
-
-        /// Filter remote version era/type when searching with `-s`
-        #[arg(
-            short = 't',
-            long = "type",
-            value_enum,
-            default_value_t = CliVersionFilter::Release
-        )]
-        filter: CliVersionFilter,
-
-        /// Maximum number of results when searching with `-s` (0 for unlimited)
-        #[arg(long = "limit", default_value_t = 30)]
-        limit: usize,
-
-        /// Custom instance name (defaults to `<version>`, `<loader>-<version>`, or pack name)
-        #[arg(short = 'n', long = "name")]
-        name: Option<String>,
-
-        /// Assign one or more short aliases to the installed instance
-        #[arg(short = 'a', long = "alias", value_name = "ALIAS")]
-        aliases: Vec<String>,
-
-        /// Mod loader to install or query (with `-s <mc_version> -l <loader>`)
-        #[arg(short = 'l', long = "loader", value_enum)]
-        loader: Option<CliLoaderKind>,
-
-        /// Specific mod loader version (defaults to latest stable)
-        #[arg(long = "loader-version")]
-        loader_version: Option<String>,
-
-        /// Extract a generic archive directly into an existing instance (for archive installs)
-        #[arg(long = "into", value_name = "INSTANCE|ID|ALIAS")]
-        into: Option<String>,
-
-        /// Explicit Java path, major version (e.g. 8/17/21), or 'auto' saved to instance.toml
-        #[arg(long = "java", value_name = "PATH|MAJOR|auto")]
-        java: Option<String>,
-
-        /// Disable version isolation for this instance
-        #[arg(long = "no-isolate")]
-        no_isolate: bool,
-
-        /// Set the newly installed instance as the default for bare `wml`
-        #[arg(long = "select")]
-        select: bool,
-
-        /// Overwrite an existing instance with the same name
-        #[arg(short = 'f', long = "force")]
-        force: bool,
-    },
-
-    /// List locally installed instances with IDs, aliases, and status
-    #[command(aliases = ["list", "l"])]
-    Ls {
-        /// (Deprecated; use `wml ver`) List remote available Minecraft versions
-        #[arg(short = 'r', long = "remote", hide = true)]
-        remote: bool,
-
-        #[arg(short = 't', long = "type", value_enum, default_value_t = CliVersionFilter::Release, hide = true)]
-        filter: CliVersionFilter,
-
-        #[arg(long = "search", hide = true)]
-        search: Option<String>,
-
-        #[arg(long = "limit", default_value_t = 30, hide = true)]
-        limit: usize,
-    },
-
-    /// Set the default instance launched when running bare `wml`
-    #[command(alias = "select")]
-    Use {
-        /// Installed instance name, alias, or numeric ID
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: String,
-    },
-
-    // ── Group 2: Manage ──────────────────────────────────────────────────────
-    /// Manage installed instances (ls, info, set, use, rm, alias)
-    #[command(visible_alias = "inst")]
-    Instance {
+    /// Manage game instances & content (mods, worlds, servers, resource packs, shaders)
+    #[command(name = "inst", alias = "i")]
+    Inst {
         #[command(subcommand)]
-        action: InstanceCommands,
+        action: InstCommands,
     },
 
-    /// Manage local and official Mojang Java runtimes (ls, install, use, rm)
-    Java {
-        #[command(subcommand)]
-        action: JavaCommands,
-    },
-
-    /// Manage verified Microsoft accounts (login, logout, status, refresh, ls, use)
-    #[command(visible_alias = "acc", alias = "account")]
+    /// Manage official Microsoft accounts
+    #[command(name = "auth", alias = "a")]
     Auth {
         #[command(subcommand)]
         action: AuthCommands,
     },
 
-    /// View or modify persistent WML configuration (`config.toml`)
-    #[command(visible_alias = "cfg")]
-    Config {
+    /// Manage launcher configuration (`config.toml`)
+    #[command(name = "cfg", alias = "c")]
+    Cfg {
         #[command(subcommand)]
-        action: ConfigCommands,
+        action: CfgCommands,
     },
 
-    /// Inspect or install modpack archives (.mrpack/.zip/.tar.gz/.7z)
-    #[command(visible_alias = "mp", alias = "pack")]
-    Modpack {
+    /// Manage local & Mojang official Java runtimes
+    #[command(name = "java", alias = "j")]
+    Java {
         #[command(subcommand)]
-        action: ModpackCommands,
+        action: JavaCommands,
     },
 
-    // ── Group 3: Tools ───────────────────────────────────────────────────────
-    /// Run the interactive first-run setup wizard (`config.toml`)
-    Init {
-        /// Overwrite existing config.toml without prompting
-        #[arg(short = 'f', long = "force")]
-        force: bool,
-    },
-
-    /// Inspect, export (.zip), or clean diagnostic error logs
-    #[command(visible_alias = "log")]
-    Logs {
+    /// Inspect, export, and clean launcher & crash logs
+    #[command(name = "log", alias = "lg")]
+    Log {
         #[command(subcommand)]
-        action: LogsCommands,
+        action: LogCommands,
     },
 
-    // ── Hidden Legacy Top-Level Compatibility Commands ───────────────────────
-    #[command(hide = true, aliases = ["ver", "v"])]
-    Versions {
-        #[arg(short = 't', long = "type", value_enum, default_value_t = CliVersionFilter::Release)]
-        filter: CliVersionFilter,
-
-        #[arg(short = 'l', long = "loader", value_enum)]
-        loader: Option<CliLoaderKind>,
-
-        #[arg(long = "mc", value_name = "VERSION")]
-        mc_version: Option<String>,
-
-        #[arg(short = 's', long = "search")]
-        search: Option<String>,
-
-        #[arg(long = "limit", default_value_t = 30)]
-        limit: usize,
-    },
-    #[command(hide = true, alias = "show")]
-    Info {
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: Option<String>,
-    },
-
-    #[command(hide = true, aliases = ["rm", "del"])]
-    Remove {
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: String,
-
-        #[arg(short = 'y', long = "yes")]
-        yes: bool,
-    },
-
-    #[command(hide = true, alias = "al")]
-    Alias {
+    /// Diagnostics, ASCII banner, and utility tools
+    #[command(name = "tools", alias = "t")]
+    Tools {
         #[command(subcommand)]
-        action: AliasCommands,
+        action: ToolsCommands,
     },
 }
 
-#[derive(Debug, Subcommand)]
-pub enum InstanceCommands {
-    /// List locally installed instances with IDs, aliases, and status
-    #[command(alias = "list")]
-    Ls,
+// ── 1. inst (i) ──────────────────────────────────────────────────────────────
 
-    /// Show detailed information and instance.toml settings for an instance
-    #[command(alias = "show")]
-    Info {
-        /// Target instance name, alias, or numeric ID (defaults to selected instance)
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: Option<String>,
+#[derive(Debug, Subcommand)]
+pub enum InstCommands {
+    /// Launch a game instance (defaults to active default instance)
+    #[command(name = "run", alias = "r")]
+    Run {
+        /// Instance ID, name, alias, `default`, or `latest`
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+
+        #[command(flatten)]
+        launch: LaunchArgs,
     },
 
-    /// Update an instance's instance.toml configuration (preserving user comments)
-    Set {
-        /// Target instance name, alias, or numeric ID
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: String,
+    /// Install a new instance from a Minecraft version (`latest`/`1.21.4`) or local modpack archive
+    #[command(name = "add", alias = "a")]
+    Add {
+        /// Minecraft version (`latest`, `1.21.4`, ...) OR local modpack file (`.mrpack`/`.zip`/`.tar.gz`/`.7z`)
+        #[arg(value_name = "SOURCE")]
+        source: String,
 
-        /// Set instance Java preference ('auto', major version like '21', or executable path)
-        #[arg(long = "java", value_name = "PATH|MAJOR|auto")]
+        /// Custom instance name
+        #[arg(short = 'n', long = "name", value_name = "NAME")]
+        name: Option<String>,
+
+        /// Bind one or more quick-launch aliases (repeatable)
+        #[arg(long = "alias", value_name = "ALIAS")]
+        aliases: Vec<String>,
+
+        /// Mod loader (vanilla | fabric | quilt | forge | neoforge)
+        #[arg(short = 'l', long = "loader", value_enum, default_value_t = CliLoader::Vanilla)]
+        loader: CliLoader,
+
+        /// Specific mod loader version (defaults to latest stable)
+        #[arg(long = "loader-version", value_name = "VER")]
+        loader_version: Option<String>,
+
+        /// Disable per-instance directory isolation
+        #[arg(long = "no-isolate")]
+        no_isolate: bool,
+
+        /// Instance Java preference (auto, major version like 21, or path)
+        #[arg(short = 'j', long = "java", value_name = "SPEC")]
         java: Option<String>,
 
-        /// Override automatic official Java downloads ('true', 'false', or 'inherit')
+        /// Set as default instance after installation
+        #[arg(long = "select")]
+        select: bool,
+
+        /// Overwrite an existing ready instance
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+
+        /// Existing target instance when extracting a generic archive without a modpack manifest
+        #[arg(long = "into", value_name = "TARGET")]
+        into: Option<String>,
+    },
+
+    /// List all installed instances
+    #[command(name = "list", alias = "ls")]
+    List,
+
+    /// Show detailed metadata, configuration, and content summary for an instance
+    #[command(name = "info", alias = "in")]
+    Info {
+        /// Instance ID, name, alias, `default`, or `latest` (defaults to default instance)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Set the default instance
+    #[command(name = "use", alias = "u")]
+    Use {
+        /// Instance ID, name, alias, or `latest`
+        #[arg(value_name = "TARGET")]
+        target: String,
+    },
+
+    /// Edit instance configuration (`instance.toml`: Java, memory, JVM, window, LWJGL/OpenAL, Quick Play)
+    #[command(name = "set", alias = "s")]
+    Set {
+        /// Instance ID, name, alias, `default`, or `latest`
+        #[arg(value_name = "TARGET")]
+        target: String,
+
+        /// Java selection (`auto`, major version `8`/`17`/`21`, or path)
+        #[arg(long = "java", value_name = "SPEC")]
+        java: Option<String>,
+
+        /// Auto-download official Mojang Java (`true`, `false`, or `inherit`)
         #[arg(long = "java-auto-download", value_name = "BOOL|inherit")]
         java_auto_download: Option<String>,
 
-        /// Set instance max JVM heap memory in MiB (or 'inherit' to clear)
-        #[arg(short = 'm', long = "memory", value_name = "MB|inherit")]
-        memory: Option<String>,
+        /// Max JVM heap MiB (or `inherit`)
+        #[arg(long = "max-memory", value_name = "MB|inherit")]
+        max_memory: Option<String>,
 
-        /// Set instance min JVM heap memory in MiB (or 'inherit' to clear)
+        /// Min JVM heap MiB (or `inherit`)
         #[arg(long = "min-memory", value_name = "MB|inherit")]
         min_memory: Option<String>,
 
-        /// Set extra JVM arguments (space-separated string, or 'inherit' to clear)
-        #[arg(long = "jvm-args", value_name = "ARGS|inherit", allow_hyphen_values = true)]
+        /// Extra JVM arguments separated by spaces (or `inherit`)
+        #[arg(long = "jvm-args", value_name = "ARGS|inherit")]
         jvm_args: Option<String>,
 
-        /// Set game window width in pixels (or 'inherit' to clear)
+        /// Window width in pixels (or `inherit`)
         #[arg(long = "width", value_name = "PX|inherit")]
         width: Option<String>,
 
-        /// Set game window height in pixels (or 'inherit' to clear)
+        /// Window height in pixels (or `inherit`)
         #[arg(long = "height", value_name = "PX|inherit")]
         height: Option<String>,
 
-        /// Override fullscreen mode ('true', 'false', or 'inherit')
+        /// Fullscreen mode (`true`, `false`, or `inherit`)
         #[arg(long = "fullscreen", value_name = "BOOL|inherit")]
         fullscreen: Option<String>,
 
-        /// Set instance version isolation ('true' or 'false')
+        /// Version isolation (`true` or `false`)
         #[arg(long = "isolate", value_name = "BOOL")]
         isolate: Option<bool>,
+
+        /// LWJGL native library override (`bundled`, `system`, `inherit`, or directory path)
+        #[arg(long = "lwjgl", value_name = "MODE|PATH")]
+        lwjgl: Option<String>,
+
+        /// OpenAL native library override (`bundled`, `system`, `inherit`, or library path)
+        #[arg(long = "openal", value_name = "MODE|PATH")]
+        openal: Option<String>,
+
+        /// Quick Play singleplayer world folder name (or `none` to clear)
+        #[arg(long = "qp-world", value_name = "WORLD|none")]
+        qp_world: Option<String>,
+
+        /// Quick Play multiplayer server `host[:port]` (or `none` to clear)
+        #[arg(long = "qp-server", value_name = "ADDR|none")]
+        qp_server: Option<String>,
+
+        /// Quick Play Realms ID (or `none` to clear)
+        #[arg(long = "qp-realms", value_name = "ID|none")]
+        qp_realms: Option<String>,
+
+        /// Quick Play log file path (or `none` to clear)
+        #[arg(long = "qp-log", value_name = "PATH|none")]
+        qp_log: Option<String>,
+
+        /// Clear all Quick Play settings
+        #[arg(long = "clear-qp")]
+        clear_qp: bool,
     },
 
-    /// Set the default instance launched when running bare `wml`
-    #[command(alias = "select")]
-    Use {
-        /// Target instance name, alias, or numeric ID
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: String,
-    },
+    /// Check for and upgrade a modded instance's loader version
+    #[command(name = "update", alias = "up")]
+    Update {
+        /// Instance ID, name, alias, `default`, or `latest` (defaults to default instance)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
 
-    /// Remove an installed instance and its files
-    #[command(aliases = ["remove", "del"])]
-    Rm {
-        /// Target instance name, alias, or numeric ID
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: String,
+        /// Upgrade to a specific loader version (defaults to latest stable)
+        #[arg(long = "loader-version", value_name = "VER")]
+        loader_version: Option<String>,
+
+        /// Check available loader update without applying changes
+        #[arg(long = "check")]
+        check: bool,
 
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
 
-    /// Manage custom short aliases for instances (add, rm, ls)
-    #[command(visible_alias = "al")]
-    Alias {
-        #[command(subcommand)]
-        action: AliasCommands,
+    /// Delete an instance and its files
+    #[command(name = "remove", alias = "rm")]
+    Remove {
+        /// Instance ID, name, alias, `default`, or `latest`
+        #[arg(value_name = "TARGET")]
+        target: String,
+
+        /// Skip confirmation prompt
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
 
-    /// (Hidden compatibility alias for `instance info`)
-    #[command(hide = true, aliases = ["cfg", "path"])]
-    Config {
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: Option<String>,
+    /// Search official remote Minecraft and mod loader versions
+    #[command(name = "search", alias = "q")]
+    Search {
+        /// Include snapshot versions
+        #[arg(long = "snapshots")]
+        snapshots: bool,
+
+        /// Include old alpha/beta versions
+        #[arg(long = "old")]
+        old: bool,
+
+        /// Query available versions for a specific mod loader
+        #[arg(short = 'l', long = "loader", value_enum)]
+        loader: Option<CliLoader>,
+
+        /// Minecraft version when querying loader versions
+        #[arg(long = "mc", value_name = "VER")]
+        mc: Option<String>,
+
+        /// Results per page (default: 15)
+        #[arg(long = "limit", default_value_t = 15)]
+        limit: usize,
+    },
+
+    /// Manage quick-launch aliases for instances
+    #[command(name = "alias", alias = "al")]
+    Alias {
+        #[command(subcommand)]
+        action: InstAliasCommands,
+    },
+
+    /// Export an instance as a standard Modrinth `.mrpack` modpack
+    #[command(name = "export", alias = "ex")]
+    Export {
+        /// Instance ID, name, alias, `default`, or `latest` (defaults to default instance)
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Output `.mrpack` file path
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: PathBuf,
+
+        /// Modpack display name (defaults to instance name)
+        #[arg(long = "name", value_name = "NAME")]
+        name: Option<String>,
+
+        /// Modpack version string (default: 1.0.0)
+        #[arg(long = "pack-version", default_value = "1.0.0", value_name = "VER")]
+        pack_version: String,
+
+        /// Optional modpack summary description
+        #[arg(long = "summary", value_name = "TEXT")]
+        summary: Option<String>,
+
+        /// Include untracked local mods & packs inside `overrides/`
+        #[arg(long = "include-local")]
+        include_local: bool,
+
+        /// Include world saves (`saves/`) inside `overrides/`
+        #[arg(long = "include-saves")]
+        include_saves: bool,
+    },
+
+    // ── Instance Content Sub-Domains ─────────────────────────────────────────
+
+    /// Manage instance mods (`mods/`)
+    #[command(name = "mod", alias = "m")]
+    Mod {
+        #[command(subcommand)]
+        action: ModCommands,
+    },
+
+    /// Manage instance world saves (`saves/`)
+    #[command(name = "world", alias = "w")]
+    World {
+        #[command(subcommand)]
+        action: WorldCommands,
+    },
+
+    /// Manage multiplayer server list (`servers.dat`)
+    #[command(name = "server", alias = "sv")]
+    Server {
+        #[command(subcommand)]
+        action: ServerCommands,
+    },
+
+    /// Manage instance resource packs (`resourcepacks/`)
+    #[command(name = "resourcepack", alias = "rp")]
+    Resourcepack {
+        #[command(subcommand)]
+        action: PackCommands,
+    },
+
+    /// Manage instance shader packs (`shaderpacks/`)
+    #[command(name = "shader", alias = "sh")]
+    Shader {
+        #[command(subcommand)]
+        action: PackCommands,
     },
 }
 
 #[derive(Debug, Subcommand)]
-pub enum AliasCommands {
-    /// Add an alias to an instance (e.g. `wml inst alias add 1 nf`)
-    #[command(aliases = ["set", "a"])]
+pub enum InstAliasCommands {
+    /// Bind an alias to an instance
+    #[command(name = "add", alias = "a")]
     Add {
-        /// Target instance name, existing alias, or numeric ID
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: String,
-
-        /// New alias name (cannot be purely numeric or a reserved command)
+        /// Instance ID, name, alias, `default`, or `latest`
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// New alias name
+        #[arg(value_name = "ALIAS")]
         alias: String,
     },
 
     /// Remove an existing alias
-    #[command(aliases = ["remove", "del"])]
-    Rm {
+    #[command(name = "remove", alias = "rm")]
+    Remove {
         /// Alias name to remove
+        #[arg(value_name = "ALIAS")]
         alias: String,
     },
 
-    /// List aliases for all instances or a single instance
-    #[command(alias = "list")]
-    Ls {
-        /// Optional instance name, alias, or numeric ID to filter
-        #[arg(value_name = "INSTANCE|ID|ALIAS")]
-        instance: Option<String>,
-    },
+    /// List all configured instance aliases
+    #[command(name = "list", alias = "ls")]
+    List,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum JavaCommands {
-    /// List WML-managed official Java runtimes and local system Java installations
-    #[command(alias = "list")]
-    Ls,
-
-    /// Download and install an official Mojang Java runtime (e.g. 8, 17, 21, or component name)
-    #[command(visible_alias = "i", alias = "add")]
-    Install {
-        /// Major version (8, 17, 21) or Mojang runtime component (e.g. jre-legacy, java-runtime-delta)
-        #[arg(value_name = "VERSION|COMPONENT")]
-        spec: String,
+pub enum ModCommands {
+    /// List installed mods in an instance
+    #[command(name = "list", alias = "ls")]
+    List {
+        /// Target instance (defaults to default instance; accepts ID, name, alias, default, latest)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
     },
 
-    /// Set the default Java template in config.toml ('auto', major version, or executable path)
-    #[command(alias = "set")]
-    Use {
-        /// 'auto', major version (e.g. 8, 17, 21), or explicit Java executable path
-        #[arg(value_name = "PATH|MAJOR|auto")]
-        spec: String,
+    /// Search compatible mods on Modrinth for an instance
+    #[command(name = "search", alias = "q")]
+    Search {
+        /// Search query keyword
+        #[arg(value_name = "QUERY")]
+        query: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Results per page (default: 15)
+        #[arg(long = "limit", default_value_t = 15)]
+        limit: usize,
     },
 
-    /// Remove a WML-managed official Java runtime
-    #[command(aliases = ["remove", "del"])]
-    Rm {
-        /// Major version (8, 17, 21) or Mojang runtime component name
-        #[arg(value_name = "VERSION|COMPONENT")]
-        spec: String,
+    /// Add one or more mods from Modrinth slugs/IDs or local `.jar` files
+    #[command(name = "add", alias = "a")]
+    Add {
+        /// Modrinth slugs, project IDs, or local `.jar` paths
+        #[arg(value_name = "MOD", required = true, num_args = 1..)]
+        mods: Vec<String>,
 
-        /// Skip confirmation prompt
-        #[arg(short = 'y', long = "yes")]
-        yes: bool,
-    },
-}
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
 
-#[derive(Debug, Subcommand)]
-pub enum AuthCommands {
-    /// Sign in via official Microsoft OAuth2 device code and verify game ownership
-    #[command(aliases = ["add", "msa"])]
-    Login,
-
-    /// Sign out and remove a saved account (defaults to active account if omitted)
-    #[command(aliases = ["rm", "remove"])]
-    Logout {
-        /// Username to remove (defaults to currently active account)
-        username: Option<String>,
+        /// Skip automatic installation of required Modrinth dependencies
+        #[arg(long = "no-deps")]
+        no_deps: bool,
     },
 
-    /// Show current authentication and ownership verification status
-    Status,
-
-    /// Refresh active account token and re-verify game ownership
-    #[command(alias = "reauth")]
-    Refresh,
-
-    /// List verified accounts
-    #[command(alias = "list")]
-    Ls,
-
-    /// Select an authenticated account as active
-    #[command(alias = "select")]
-    Use {
-        /// Username to activate
-        username: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ConfigCommands {
-    /// Show all configuration values
-    #[command(aliases = ["show", "view"])]
-    Ls,
-
-    /// Get a single configuration value
-    Get { key: String },
-
-    /// Set a configuration value (preserves comments in config.toml)
-    Set { key: String, value: String },
-
-    /// Reset configuration to defaults
-    Reset,
-
-    /// Print resolved storage directories (config, state, data, cache, logs, secrets, runtimes)
-    #[command(alias = "paths")]
-    Path,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ModpackCommands {
-    /// Inspect archive format and modpack manifest without installing
-    #[command(alias = "info")]
-    Inspect {
-        /// Path to the archive file
-        archive: PathBuf,
-    },
-
-    /// Install a modpack or extract an archive (also supported directly via `wml i <archive>`)
-    #[command(visible_alias = "i", alias = "add")]
-    Install {
-        /// Path to the modpack or archive file
-        archive: PathBuf,
-
-        /// Custom instance name for the installed modpack
-        #[arg(short = 'n', long = "name")]
+    /// Check for or apply updates to installed Modrinth mods
+    #[command(name = "update", alias = "up")]
+    Update {
+        /// Optional mod name/slug filter (omit to check/update all mods)
+        #[arg(value_name = "NAME")]
         name: Option<String>,
 
-        /// Assign one or more short aliases to the installed instance
-        #[arg(short = 'a', long = "alias", value_name = "ALIAS")]
-        aliases: Vec<String>,
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
 
-        /// Extract a generic archive directly into an existing instance (name, alias, or ID)
-        #[arg(long = "into", value_name = "INSTANCE|ID|ALIAS")]
-        into: Option<String>,
+        /// Only check for updates without downloading
+        #[arg(long = "check")]
+        check: bool,
+    },
 
-        /// Explicit Java path, major version (e.g. 8/17/21), or 'auto' for Forge/NeoForge packs
-        #[arg(long = "java", value_name = "PATH|MAJOR|auto")]
-        java: Option<String>,
+    /// Enable a disabled mod
+    #[command(name = "enable", alias = "on")]
+    Enable {
+        /// Mod name, slug, or filename
+        #[arg(value_name = "NAME")]
+        name: String,
 
-        /// Set the installed instance as default
-        #[arg(short = 's', long = "select")]
-        select: bool,
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
 
-        /// Overwrite existing instance with the same name
+    /// Disable an installed mod without deleting it
+    #[command(name = "disable", alias = "off")]
+    Disable {
+        /// Mod name, slug, or filename
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Delete an installed mod
+    #[command(name = "remove", alias = "rm")]
+    Remove {
+        /// Mod name, slug, or filename
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorldCommands {
+    /// List singleplayer worlds in `saves/`
+    #[command(name = "list", alias = "ls")]
+    List {
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Show detailed metadata for a world (`level.dat` NBT + file count + size)
+    #[command(name = "info", alias = "in")]
+    Info {
+        /// World folder or display name
+        #[arg(value_name = "WORLD")]
+        world: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Export / back up a world to a `.zip` archive
+    #[command(name = "export", alias = "ex")]
+    Export {
+        /// World folder or display name
+        #[arg(value_name = "WORLD")]
+        world: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Output `.zip` file path (defaults to `<instance>/backups/world-<name>-<ts>.zip`)
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+
+    /// Permanently delete a world directory
+    #[command(name = "remove", alias = "rm")]
+    Remove {
+        /// World folder or display name
+        #[arg(value_name = "WORLD")]
+        world: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Skip confirmation prompt
         #[arg(short = 'f', long = "force")]
         force: bool,
     },
 }
 
 #[derive(Debug, Subcommand)]
-pub enum LogsCommands {
-    /// List recent session logs and exported error bundles
-    #[command(alias = "list")]
-    Ls,
-
-    /// Export a standardized compressed ZIP diagnostic log bundle
-    #[command(aliases = ["bundle", "pack"])]
-    Export {
-        /// Optional output path for the generated .zip bundle
-        #[arg(short = 'o', long = "output", value_name = "PATH")]
-        output: Option<PathBuf>,
-
-        /// Optional instance name to attach recent crash reports from
-        #[arg(short = 'i', long = "instance")]
-        instance: Option<String>,
+pub enum ServerCommands {
+    /// List servers saved in `servers.dat`
+    #[command(name = "list", alias = "ls")]
+    List {
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
     },
 
-    /// Delete old session logs and bundles
-    Clean {
+    /// Add a server entry to `servers.dat`
+    #[command(name = "add", alias = "a")]
+    Add {
+        /// Display name of the server
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// Server address (`host` or `host:port`)
+        #[arg(value_name = "ADDR")]
+        address: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Server resource pack policy (`prompt` | `enabled` | `disabled`)
+        #[arg(long = "textures", value_enum, default_value_t = CliTexturePolicy::Prompt)]
+        textures: CliTexturePolicy,
+    },
+
+    /// Remove a server entry by name, address, or 1-based index
+    #[command(name = "remove", alias = "rm")]
+    Remove {
+        /// Server name, address, or 1-based index
+        #[arg(value_name = "SERVER")]
+        query: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PackCommands {
+    /// List installed packs
+    #[command(name = "list", alias = "ls")]
+    List {
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Search compatible packs on Modrinth
+    #[command(name = "search", alias = "q")]
+    Search {
+        /// Search query keyword
+        #[arg(value_name = "QUERY")]
+        query: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Results per page (default: 15)
+        #[arg(long = "limit", default_value_t = 15)]
+        limit: usize,
+    },
+
+    /// Add one or more packs from local `.zip`/folders or Modrinth slugs
+    #[command(name = "add", alias = "a")]
+    Add {
+        /// Local `.zip` paths, directories, or Modrinth slugs/IDs
+        #[arg(value_name = "PACK", required = true, num_args = 1..)]
+        packs: Vec<String>,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Enable a disabled pack
+    #[command(name = "enable", alias = "on")]
+    Enable {
+        /// Pack name, slug, or filename
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Disable an installed pack
+    #[command(name = "disable", alias = "off")]
+    Disable {
+        /// Pack name, slug, or filename
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+
+    /// Delete an installed pack
+    #[command(name = "remove", alias = "rm")]
+    Remove {
+        /// Pack name, slug, or filename
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+    },
+}
+
+// ── 2. auth (a) ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommands {
+    /// Sign in with an official Microsoft account (Device Code OAuth2 + ownership check)
+    #[command(name = "login", alias = "li")]
+    Login,
+
+    /// Sign out and delete saved tokens for an account
+    #[command(name = "logout", alias = "lo")]
+    Logout {
+        /// Username or UUID (defaults to active account)
+        #[arg(value_name = "ACCOUNT")]
+        account: Option<String>,
+    },
+
+    /// List authenticated accounts
+    #[command(name = "list", alias = "ls")]
+    List,
+
+    /// Show active or specified account status & token expiry
+    #[command(name = "info", alias = "in")]
+    Info {
+        /// Username or UUID (defaults to active account)
+        #[arg(value_name = "ACCOUNT")]
+        account: Option<String>,
+    },
+
+    /// Switch active default account
+    #[command(name = "use", alias = "u")]
+    Use {
+        /// Username or UUID
+        #[arg(value_name = "ACCOUNT")]
+        account: String,
+    },
+
+    /// Refresh OAuth2 & Minecraft Services token and re-verify ownership
+    #[command(name = "update", alias = "up")]
+    Update {
+        /// Username or UUID (defaults to active account)
+        #[arg(value_name = "ACCOUNT")]
+        account: Option<String>,
+    },
+}
+
+// ── 3. cfg (c) ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Subcommand)]
+pub enum CfgCommands {
+    /// Run interactive setup wizard and generate commented `config.toml`
+    #[command(name = "init", alias = "i")]
+    Init {
+        /// Overwrite existing `config.toml`
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+    },
+
+    /// Show all global configuration entries
+    #[command(name = "list", alias = "ls")]
+    List,
+
+    /// Read a single configuration key
+    #[command(name = "info", alias = "in")]
+    Info {
+        /// Config key (e.g. max_memory_mb, language, java.selection)
+        #[arg(value_name = "KEY")]
+        key: String,
+    },
+
+    /// Update a configuration key (preserves comments in `config.toml`)
+    #[command(name = "set", alias = "s")]
+    Set {
+        /// Config key
+        #[arg(value_name = "KEY")]
+        key: String,
+        /// New value
+        #[arg(value_name = "VALUE")]
+        value: String,
+    },
+
+    /// Reset `config.toml` to built-in defaults
+    #[command(name = "remove", alias = "rm")]
+    Remove {
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
+
+    /// Show all resolved launcher storage & security paths
+    #[command(name = "path", alias = "p")]
+    Path,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ── 4. java (j) ──────────────────────────────────────────────────────────────
 
-    #[test]
-    fn parses_bare_wml_new_commands_and_hidden_legacy_aliases() {
-        let bare = Cli::try_parse_from(["wml"]).expect("bare");
-        assert!(bare.command.is_none());
-        assert!(bare.quick_launch.instance.is_none());
-        assert!(!bare.quick_launch.has_explicit_launch_flags());
+#[derive(Debug, Subcommand)]
+pub enum JavaCommands {
+    /// List WML-managed official Java runtimes and detected system Javas
+    #[command(name = "list", alias = "ls")]
+    List,
 
-        let direct = Cli::try_parse_from(["wml", "survival", "--with-log"]).expect("direct");
-        assert!(direct.command.is_none());
-        assert_eq!(direct.quick_launch.instance.as_deref(), Some("survival"));
-        assert!(direct.quick_launch.with_log);
+    /// Download and install an official Mojang Java runtime (e.g. 8, 17, 21)
+    #[command(name = "add", alias = "a")]
+    Add {
+        /// Java major version (`8`, `17`, `21`) or Mojang component name
+        #[arg(value_name = "SPEC")]
+        spec: String,
+    },
 
-        let sub = Cli::try_parse_from(["wml", "i", "1.21.4", "-l", "neoforge", "--select"])
-            .expect("sub");
-        assert!(matches!(sub.command, Some(Commands::Install { .. })));
+    /// Set the global default Java template in `config.toml` (`auto`, `21`, or path)
+    #[command(name = "use", alias = "u")]
+    Use {
+        /// `auto`, major version (`8`/`17`/`21`), or path to `java` executable
+        #[arg(value_name = "SPEC")]
+        spec: String,
+    },
 
-        let search_vanilla = Cli::try_parse_from(["wml", "i", "-s"]).expect("search vanilla");
-        assert!(matches!(
-            search_vanilla.command,
-            Some(Commands::Install {
-                search: true,
-                target: None,
-                loader: None,
-                ..
-            })
-        ));
+    /// Remove a WML-managed official Java runtime
+    #[command(name = "remove", alias = "rm")]
+    Remove {
+        /// Java major version (`8`, `17`, `21`) or Mojang component name
+        #[arg(value_name = "SPEC")]
+        spec: String,
+    },
+}
 
-        let search_loader =
-            Cli::try_parse_from(["wml", "install", "-s", "26.2", "-l", "fabric", "--limit", "5"])
-                .expect("search loader");
-        assert!(matches!(
-            search_loader.command,
-            Some(Commands::Install {
-                search: true,
-                target: Some(ref t),
-                loader: Some(CliLoaderKind::Fabric),
-                limit: 5,
-                ..
-            }) if t == "26.2"
-        ));
+// ── 5. log (lg) ──────────────────────────────────────────────────────────────
 
-        let pack = Cli::try_parse_from(["wml", "i", "demo.mrpack", "-a", "pk"]).expect("pack");
-        assert!(matches!(pack.command, Some(Commands::Install { .. })));
+#[derive(Debug, Subcommand)]
+pub enum LogCommands {
+    /// List recent session logs and crash bundles
+    #[command(name = "list", alias = "ls")]
+    List {
+        /// Maximum entries to display
+        #[arg(long = "limit", default_value_t = 20)]
+        limit: usize,
+    },
 
-        let ls = Cli::try_parse_from(["wml", "--json", "ls"]).expect("ls");
-        assert!(ls.json);
-        assert!(matches!(ls.command, Some(Commands::Ls { .. })));
+    /// Export a diagnostic `.zip` bundle with sanitized logs & system info
+    #[command(name = "export", alias = "ex")]
+    Export {
+        /// Output `.zip` file path
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
 
-        // Hidden legacy compatibility commands still parse cleanly
-        assert!(matches!(
-            Cli::try_parse_from(["wml", "launch", "1"]).expect("legacy launch").command,
-            Some(Commands::Run(_))
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["wml", "select", "1"]).expect("legacy select").command,
-            Some(Commands::Use { .. })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["wml", "rm", "1", "-y"]).expect("legacy rm").command,
-            Some(Commands::Remove { .. })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["wml", "al", "add", "1", "nf"]).expect("legacy al").command,
-            Some(Commands::Alias { .. })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["wml", "account", "status"]).expect("legacy account").command,
-            Some(Commands::Auth { .. })
-        ));
-    }
+        /// Include crash reports from a specific instance
+        #[arg(long = "instance", value_name = "TARGET")]
+        instance: Option<String>,
+    },
+
+    /// Clean older log files while retaining the most recent sessions
+    #[command(name = "clean", alias = "cl")]
+    Clean {
+        /// Number of recent sessions to keep
+        #[arg(long = "keep", default_value_t = 10)]
+        keep: usize,
+    },
+}
+
+// ── 6. tools (t) ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Subcommand)]
+pub enum ToolsCommands {
+    /// Display the WML ASCII art banner and version info
+    #[command(name = "banner", alias = "b")]
+    Banner,
+
+    /// Run environment health diagnostics (paths, credentials, Java, Client ID, default instance)
+    #[command(name = "doctor", alias = "doc")]
+    Doctor,
 }
