@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod curseforge;
 pub mod export;
 
 use std::collections::HashMap;
@@ -11,11 +12,18 @@ use tracing::{info, warn};
 use crate::config::{CommentLocale, Config, LauncherState, StoragePaths};
 use crate::download::{Checksum, DownloadTask, Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
-use crate::events::{params_from, EventSink, EventSinkExt};
-use crate::loader::{install_instance, InstallRequest};
+use crate::events::{params_from, EventSink, EventSinkExt, StageTracker};
+use crate::loader::{install_instance_with_stages, install_step_count, InstallRequest};
 use crate::minecraft::{Instance, InstanceRegistry, LoaderKind};
 use crate::modpack::archive::{copy_dir_recursive, extract_archive, safe_extract_path, ArchiveFormat};
+use crate::modpack::curseforge::{
+    resolve_curseforge_api_key, resolve_curseforge_modpack_files, CurseForgeFileRef,
+};
 
+pub use curseforge::{
+    resolve_curseforge_api_key as get_curseforge_api_key, ManualCurseForgeMod,
+    ResolvedCurseForgeFiles,
+};
 pub use export::{export_mrpack, MrpackExportOptions, MrpackExportReport};
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,12 +50,15 @@ struct ModrinthIndex {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ModrinthFile {
     path: String,
     hashes: ModrinthHashes,
     #[serde(default)]
     env: Option<ModrinthEnv>,
     downloads: Vec<String>,
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,10 +110,8 @@ struct CurseForgeModLoader {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CurseForgeFile {
-    #[allow(dead_code)]
     #[serde(rename = "projectID")]
     project_id: u64,
-    #[allow(dead_code)]
     #[serde(rename = "fileID")]
     file_id: u64,
     #[serde(default = "default_true")]
@@ -133,6 +142,7 @@ pub struct ModpackInstallOptions<'a> {
     pub select_after: bool,
     pub force: bool,
     pub java_override: Option<&'a str>,
+    pub curseforge_api_key: Option<&'a str>,
     pub comment_locale: CommentLocale,
 }
 
@@ -189,7 +199,13 @@ async fn install_modpack_staged(
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
 ) -> Result<(Instance, Vec<String>)> {
-    sink.stage(1, 0, "extract_modpack");
+    let has_cf_api_key =
+        resolve_curseforge_api_key(config.curseforge_api_key.as_deref(), opts.curseforge_api_key)
+            .is_some();
+    let planned_total = peek_modpack_stage_count(opts.archive_path, has_cf_api_key).unwrap_or(2);
+    let stages = StageTracker::new(planned_total);
+
+    stages.next(sink, "extract_modpack");
     let fmt = extract_archive(opts.archive_path, staging)?;
     let root = unwrap_single_root_dir(staging);
     info!(
@@ -208,7 +224,7 @@ async fn install_modpack_staged(
             ]),
         );
         return install_modrinth(
-            &root, opts, paths, config, state, registry, downloader, mirror, sink,
+            &root, opts, paths, config, state, registry, downloader, mirror, sink, &stages,
         )
         .await;
     }
@@ -223,7 +239,7 @@ async fn install_modpack_staged(
             ]),
         );
         return install_curseforge(
-            &root, opts, paths, config, state, registry, downloader, mirror, sink,
+            &root, opts, paths, config, state, registry, downloader, mirror, sink, &stages,
         )
         .await;
     }
@@ -238,7 +254,7 @@ async fn install_modpack_staged(
             ]),
         );
         return install_multimc(
-            &root, opts, paths, config, state, registry, downloader, mirror, sink,
+            &root, opts, paths, config, state, registry, downloader, mirror, sink, &stages,
         )
         .await;
     }
@@ -264,9 +280,9 @@ async fn install_modpack_staged(
 
     let instance = registry.resolve(target_name)?.clone();
     let game_dir = instance.game_dir(paths, config.isolate_versions);
-    sink.stage_with(
-        2,
-        2,
+    stages.ensure_total(2);
+    stages.next_with(
+        sink,
         "apply_overrides",
         params_from([("instance", instance.name.clone())]),
     );
@@ -295,6 +311,7 @@ async fn install_modrinth(
     downloader: &Downloader,
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
+    stages: &StageTracker,
 ) -> Result<(Instance, Vec<String>)> {
     let idx_path = root.join("modrinth.index.json");
     let raw = fs::read_to_string(&idx_path).map_err(|e| WmlError::io_path(&idx_path, e))?;
@@ -308,12 +325,13 @@ async fn install_modrinth(
         .ok_or_else(|| WmlError::Modpack("modrinth.index.json is missing 'minecraft' dependency".into()))?;
 
     let (loader, loader_ver) = resolve_modrinth_loader(&index.dependencies);
+    stages.ensure_total(1 + install_step_count(loader) + 2);
     let target_name = opts
         .instance_name
         .map(str::to_string)
         .unwrap_or_else(|| sanitize_name(&index.name));
 
-    let instance = install_instance(
+    let instance = install_instance_with_stages(
         &InstallRequest {
             mc_version: &mc_version,
             instance_name: Some(&target_name),
@@ -333,6 +351,7 @@ async fn install_modrinth(
         downloader,
         mirror,
         sink,
+        stages,
     )
     .await?;
 
@@ -361,23 +380,22 @@ async fn install_modrinth(
             dest,
             checksum,
             label: f.path.clone(),
+            expected_size: f.file_size.filter(|&s| s > 0),
         });
     }
 
-    sink.stage_with(
-        0,
-        0,
+    stages.next_with(
+        sink,
         "download_modpack_files",
         params_from([("count", tasks.len().to_string())]),
     );
     info!(count = tasks.len(), pack = %index.name, "downloading Modrinth modpack files");
-    let stats = downloader
+    let _stats = downloader
         .download_many("download_modpack_files", tasks, sink)
         .await?;
-    sink.completed("batch_download", stats.to_params("modpack_files"));
 
     // Apply overrides and client-overrides.
-    sink.stage(0, 0, "apply_overrides");
+    stages.next(sink, "apply_overrides");
     let c1 = copy_dir_recursive(&root.join("overrides"), &game_dir)?;
     let c2 = copy_dir_recursive(&root.join("client-overrides"), &game_dir)?;
     sink.completed(
@@ -399,6 +417,7 @@ async fn install_curseforge(
     downloader: &Downloader,
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
+    stages: &StageTracker,
 ) -> Result<(Instance, Vec<String>)> {
     let manifest_path = root.join("manifest.json");
     let raw =
@@ -407,12 +426,27 @@ async fn install_curseforge(
         .map_err(|e| WmlError::json("parsing CurseForge manifest.json", e))?;
 
     let (loader, loader_ver) = resolve_curseforge_loader(&manifest.minecraft.mod_loaders);
+    let required_refs: Vec<CurseForgeFileRef> = manifest
+        .files
+        .iter()
+        .filter(|f| f.required)
+        .map(|f| CurseForgeFileRef {
+            project_id: f.project_id,
+            file_id: f.file_id,
+        })
+        .collect();
+    let cf_api_key =
+        resolve_curseforge_api_key(config.curseforge_api_key.as_deref(), opts.curseforge_api_key);
+    let will_download_cf = cf_api_key.is_some() && !required_refs.is_empty();
+    let extra_steps = if will_download_cf { 2 } else { 1 };
+    stages.ensure_total(1 + install_step_count(loader) + extra_steps);
+
     let target_name = opts
         .instance_name
         .map(str::to_string)
         .unwrap_or_else(|| sanitize_name(&manifest.name));
 
-    let instance = install_instance(
+    let instance = install_instance_with_stages(
         &InstallRequest {
             mc_version: &manifest.minecraft.version,
             instance_name: Some(&target_name),
@@ -432,41 +466,72 @@ async fn install_curseforge(
         downloader,
         mirror,
         sink,
+        stages,
     )
     .await?;
 
     let game_dir = instance.instance_dir(paths);
-    sink.stage(0, 0, "apply_overrides");
+    let mut warnings = Vec::new();
+
+    if let Some(api_key) = cf_api_key.filter(|_| !required_refs.is_empty()) {
+        stages.next_with(
+            sink,
+            "download_modpack_files",
+            params_from([("count", required_refs.len().to_string())]),
+        );
+        info!(
+            count = required_refs.len(),
+            pack = %manifest.name,
+            "resolving CurseForge modpack files via CurseForge Core API v1"
+        );
+        let resolved =
+            resolve_curseforge_modpack_files(&required_refs, &game_dir, &api_key, downloader)
+                .await?;
+        if !resolved.tasks.is_empty() {
+            let _stats = downloader
+                .download_many("download_modpack_files", resolved.tasks, sink)
+                .await?;
+        }
+        if !resolved.manual_downloads.is_empty() {
+            warn!(
+                count = resolved.manual_downloads.len(),
+                "some CurseForge mods prohibit third-party distribution and must be downloaded manually"
+            );
+            sink.notice_warn(
+                "curseforge_restricted_mods",
+                params_from([
+                    ("count", resolved.manual_downloads.len().to_string()),
+                    ("mods_dir", game_dir.join("mods").display().to_string()),
+                ]),
+            );
+            for item in &resolved.manual_downloads {
+                let fname = item.file_name.as_deref().unwrap_or("(see page)");
+                warnings.push(format!(
+                    "[{}] {} ({}) -> {}",
+                    item.target_dir, item.name, fname, item.download_page_url
+                ));
+            }
+        }
+    } else if !required_refs.is_empty() {
+        warn!(
+            count = required_refs.len(),
+            "CurseForge API key is required for automated mod file resolution"
+        );
+        sink.notice_warn(
+            "curseforge_manual_mods",
+            params_from([
+                ("count", required_refs.len().to_string()),
+                ("mods_dir", game_dir.join("mods").display().to_string()),
+            ]),
+        );
+    }
+
+    stages.next(sink, "apply_overrides");
     let copied = copy_dir_recursive(&root.join(&manifest.overrides), &game_dir)?;
     sink.completed(
         "overrides_applied",
         params_from([("count", copied.to_string())]),
     );
-
-    let mut warnings = Vec::new();
-    let required_files: Vec<&CurseForgeFile> =
-        manifest.files.iter().filter(|f| f.required).collect();
-    if !required_files.is_empty() {
-        warn!(
-            count = required_files.len(),
-            "CurseForge API key is required for automated mod file resolution"
-        );
-        let msg = format!(
-            "Base Minecraft {} + {} and overrides were installed. {} CurseForge mod entries require a CurseForge API key to auto-download; place their JARs into '{}'.",
-            manifest.minecraft.version,
-            loader,
-            required_files.len(),
-            game_dir.join("mods").display()
-        );
-        sink.notice_warn(
-            "curseforge_manual_mods",
-            params_from([
-                ("count", required_files.len().to_string()),
-                ("mods_dir", game_dir.join("mods").display().to_string()),
-            ]),
-        );
-        warnings.push(msg);
-    }
 
     Ok((instance, warnings))
 }
@@ -482,6 +547,7 @@ async fn install_multimc(
     downloader: &Downloader,
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
+    stages: &StageTracker,
 ) -> Result<(Instance, Vec<String>)> {
     let pack_path = root.join("mmc-pack.json");
     let raw = fs::read_to_string(&pack_path).map_err(|e| WmlError::io_path(&pack_path, e))?;
@@ -517,6 +583,7 @@ async fn install_multimc(
 
     let mc_version = mc_version
         .ok_or_else(|| WmlError::Modpack("mmc-pack.json does not specify 'net.minecraft'".into()))?;
+    stages.ensure_total(1 + install_step_count(loader) + 1);
     let fallback_name = opts
         .archive_path
         .file_stem()
@@ -527,7 +594,7 @@ async fn install_multimc(
         .map(str::to_string)
         .unwrap_or_else(|| sanitize_name(&fallback_name));
 
-    let instance = install_instance(
+    let instance = install_instance_with_stages(
         &InstallRequest {
             mc_version: &mc_version,
             instance_name: Some(&target_name),
@@ -547,11 +614,12 @@ async fn install_multimc(
         downloader,
         mirror,
         sink,
+        stages,
     )
     .await?;
 
     let game_dir = instance.instance_dir(paths);
-    sink.stage(0, 0, "apply_overrides");
+    stages.next(sink, "apply_overrides");
     let copied = if root.join(".minecraft").is_dir() {
         copy_dir_recursive(&root.join(".minecraft"), &game_dir)?
     } else if root.join("minecraft").is_dir() {
@@ -710,6 +778,57 @@ fn unwrap_single_root_dir(dir: &Path) -> PathBuf {
         }
     }
     dir.to_path_buf()
+}
+
+/// Peeks inside a `.mrpack` or `.zip` archive in memory to compute the exact top-level stage count
+/// before step 1 is emitted, ensuring `[1/N] .. [N/N]` is accurate and strictly monotonic from the start.
+fn peek_modpack_stage_count(archive_path: &Path, has_cf_api_key: bool) -> Option<usize> {
+    use std::io::Read as _;
+    let file = fs::File::open(archive_path).ok()?;
+    let mut zip = zip::ZipArchive::new(file).ok()?;
+
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).ok()?;
+        let name = entry.name().trim_start_matches("./");
+        let file_name = Path::new(name).file_name()?.to_str()?;
+        let depth = Path::new(name).components().count();
+        if depth > 2 {
+            continue;
+        }
+        if file_name == "modrinth.index.json" {
+            let mut raw = String::new();
+            entry.read_to_string(&mut raw).ok()?;
+            let idx: ModrinthIndex = serde_json::from_str(&raw).ok()?;
+            let (loader, _) = resolve_modrinth_loader(&idx.dependencies);
+            return Some(1 + install_step_count(loader) + 2);
+        }
+        if file_name == "manifest.json" {
+            let mut raw = String::new();
+            entry.read_to_string(&mut raw).ok()?;
+            let m: CurseForgeManifest = serde_json::from_str(&raw).ok()?;
+            let (loader, _) = resolve_curseforge_loader(&m.minecraft.mod_loaders);
+            let has_required = m.files.iter().any(|f| f.required);
+            let extra = if has_cf_api_key && has_required { 2 } else { 1 };
+            return Some(1 + install_step_count(loader) + extra);
+        }
+        if file_name == "mmc-pack.json" {
+            let mut raw = String::new();
+            entry.read_to_string(&mut raw).ok()?;
+            let pack: MultiMcPack = serde_json::from_str(&raw).ok()?;
+            let mut loader = LoaderKind::Vanilla;
+            for comp in &pack.components {
+                match comp.uid.as_str() {
+                    "net.fabricmc.fabric-loader" => loader = LoaderKind::Fabric,
+                    "org.quiltmc.quilt-loader" => loader = LoaderKind::Quilt,
+                    "net.minecraftforge" => loader = LoaderKind::Forge,
+                    "net.neoforged" => loader = LoaderKind::NeoForge,
+                    _ => {}
+                }
+            }
+            return Some(1 + install_step_count(loader) + 1);
+        }
+    }
+    None
 }
 
 fn sanitize_name(raw: &str) -> String {

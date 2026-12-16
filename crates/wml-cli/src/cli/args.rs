@@ -59,6 +59,18 @@ impl CliTexturePolicy {
     }
 }
 
+/// Temporary download reliability overrides for install/update/launch commands.
+#[derive(Debug, Args, Default, Clone, Copy)]
+pub struct DownloadArgs {
+    /// Override max concurrent downloads for this command (1..=64)
+    #[arg(long = "concurrency", value_name = "N")]
+    pub concurrency: Option<usize>,
+
+    /// Override streaming read idle timeout in seconds for this command (1..=600)
+    #[arg(long = "timeout", value_name = "SECS")]
+    pub timeout: Option<u64>,
+}
+
 /// Shared launch flags used by both `wml [TARGET]` and `wml inst run [TARGET]`.
 #[derive(Debug, Args, Default, Clone)]
 pub struct LaunchArgs {
@@ -235,6 +247,9 @@ pub enum InstCommands {
         /// Existing target instance when extracting a generic archive without a modpack manifest
         #[arg(long = "into", value_name = "TARGET")]
         into: Option<String>,
+
+        #[command(flatten)]
+        download: DownloadArgs,
     },
 
     /// List all installed instances
@@ -347,6 +362,9 @@ pub enum InstCommands {
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
+
+        #[command(flatten)]
+        download: DownloadArgs,
     },
 
     /// Delete an instance and its files
@@ -528,6 +546,9 @@ pub enum ModCommands {
         /// Skip automatic installation of required Modrinth dependencies
         #[arg(long = "no-deps")]
         no_deps: bool,
+
+        #[command(flatten)]
+        download: DownloadArgs,
     },
 
     /// Check for or apply updates to installed Modrinth mods
@@ -544,6 +565,9 @@ pub enum ModCommands {
         /// Only check for updates without downloading
         #[arg(long = "check")]
         check: bool,
+
+        #[command(flatten)]
+        download: DownloadArgs,
     },
 
     /// Enable a disabled mod
@@ -717,6 +741,9 @@ pub enum PackCommands {
         /// Target instance (defaults to default instance)
         #[arg(short = 't', long = "target", value_name = "TARGET")]
         target: Option<String>,
+
+        #[command(flatten)]
+        download: DownloadArgs,
     },
 
     /// Enable a disabled pack
@@ -863,6 +890,9 @@ pub enum JavaCommands {
         /// Java major version (`8`, `17`, `21`) or Mojang component name
         #[arg(value_name = "SPEC")]
         spec: String,
+
+        #[command(flatten)]
+        download: DownloadArgs,
     },
 
     /// Set the global default Java template in `config.toml` (`auto`, `21`, or path)

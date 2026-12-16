@@ -99,11 +99,24 @@ pub fn render_notice(notice: &CoreNotice) -> String {
             let mods_dir = get("mods_dir");
             if zh {
                 format!(
-                    "{count} 个 CurseForge Mod 需要手动下载并放入 '{mods_dir}'（基础游戏、加载器与配置已安装）。"
+                    "未检测到 CurseForge API Key，已跳过 {count} 个 CurseForge Mod（基础游戏、加载器与覆盖文件已安装）。请使用官方 Release，或设置 WML_CURSEFORGE_API_KEY / `wml c s curseforge_api_key <KEY>` 后重跑 `--force`，或手动放入 '{mods_dir}'。"
                 )
             } else {
                 format!(
-                    "{count} CurseForge mod(s) must be placed manually into '{mods_dir}' (base game, loader & overrides installed)."
+                    "CurseForge API key not configured; skipped {count} mod(s) (base game, loader & overrides installed). Use an official Release, set WML_CURSEFORGE_API_KEY / `wml c s curseforge_api_key <KEY>` and re-run with `--force`, or place JARs in '{mods_dir}'."
+                )
+            }
+        }
+        "curseforge_restricted_mods" => {
+            let count = get("count");
+            let mods_dir = get("mods_dir");
+            if zh {
+                format!(
+                    "有 {count} 个 Mod 作者禁用了第三方启动器分发权限，请点击下方官方链接手动下载并放入 '{mods_dir}'（其余 Mod 已自动下载完成）："
+                )
+            } else {
+                format!(
+                    "{count} mod(s) disabled third-party distribution; download them manually from the official links below into '{mods_dir}' (all other mods downloaded automatically):"
                 )
             }
         }
@@ -121,6 +134,33 @@ pub fn render_notice(notice: &CoreNotice) -> String {
                 format!("已选择 {loader} 版本 {ver}")
             } else {
                 format!("Selected {loader} version {ver}")
+            }
+        }
+        "download_rescue_retry" => {
+            let count = get("count");
+            let conc = get("concurrency");
+            if zh {
+                format!("首轮有 {count} 项下载失败，正在降并发至 {conc} 线程进行补下重试...")
+            } else {
+                format!("{count} item(s) failed in pass 1; retrying at reduced concurrency ({conc})...")
+            }
+        }
+        "run_loader_processor" => {
+            let idx = get("index");
+            let total = get("total");
+            let proc = get("processor");
+            if zh {
+                format!("运行加载器处理器 ({idx}/{total}): {proc}")
+            } else {
+                format!("Running loader processor ({idx}/{total}): {proc}")
+            }
+        }
+        "fetch_java_catalog" => {
+            let comp = get("component");
+            if zh {
+                format!("获取 Mojang 官方 Java 运行时清单 ({comp})")
+            } else {
+                format!("Fetching official Mojang Java runtime catalog ({comp})")
             }
         }
         other => other.to_string(),
@@ -578,6 +618,9 @@ impl HumanRender for CfgListData {
             let val = self.config.get_key(key).unwrap_or_default();
             let shown = if val.is_empty() {
                 theme.dim("(unset)")
+            } else if key == "curseforge_api_key" {
+                let tail: String = val.chars().rev().take(4).collect::<String>().chars().rev().collect();
+                theme.cyan(&format!("***{tail}"))
             } else {
                 theme.cyan(&val)
             };

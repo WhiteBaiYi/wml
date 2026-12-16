@@ -6,8 +6,8 @@ pub mod rules;
 pub mod version;
 
 pub use instance::{
-    ensure_version_files, fetch_vanilla_metadata, validate_instance_name, InstallState, Instance,
-    InstanceRegistry, LoaderKind,
+    ensure_version_files, ensure_version_files_with_stages, fetch_vanilla_metadata,
+    validate_instance_name, InstallState, Instance, InstanceRegistry, LoaderKind,
 };
 pub use manifest::{ManifestVersion, VersionFilter, VersionManifest};
 pub use rules::RuleContext;

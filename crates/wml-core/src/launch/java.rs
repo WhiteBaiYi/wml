@@ -11,7 +11,7 @@ use crate::download::Downloader;
 use crate::error::{Result, WmlError};
 use crate::events::{params_from, EventSink, EventSinkExt};
 use crate::launch::java_runtime::{
-    component_for_major, install_official_java_runtime, list_managed_runtimes,
+    component_for_major, install_official_java_runtime_nested, list_managed_runtimes,
 };
 
 #[derive(Debug, Clone)]
@@ -172,9 +172,13 @@ pub async fn resolve_java_smart(req: &JavaResolveRequest<'_>) -> Result<JavaRunt
             }
             if req.auto_download {
                 if let Some(dl) = req.downloader {
-                    let (_, rt) =
-                        install_official_java_runtime(target_component, req.paths, dl, req.sink)
-                            .await?;
+                    let (_, rt) = install_official_java_runtime_nested(
+                        target_component,
+                        req.paths,
+                        dl,
+                        req.sink,
+                    )
+                    .await?;
                     return Ok(rt);
                 }
             }
@@ -207,7 +211,7 @@ pub async fn resolve_java_smart(req: &JavaResolveRequest<'_>) -> Result<JavaRunt
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| component_for_major(req.required_major));
-                    match install_official_java_runtime(spec, req.paths, dl, req.sink).await {
+                    match install_official_java_runtime_nested(spec, req.paths, dl, req.sink).await {
                         Ok((_, rt)) => return Ok(rt),
                         Err(err) => {
                             // If offline or platform lacks a Mojang bundle (e.g. Linux ARM64),

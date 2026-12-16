@@ -155,8 +155,16 @@ pub struct Config {
     pub isolate_versions: bool,
     /// Whether to stream live game stdout/stderr to the terminal by default.
     pub show_game_log: bool,
-    /// Maximum concurrent downloads.
+    /// Maximum concurrent downloads (default: 12, range: 1..=64).
     pub max_concurrent_downloads: usize,
+    /// HTTP connection timeout in seconds (default: 15).
+    pub connect_timeout_secs: u64,
+    /// Streaming read idle timeout in seconds (default: 30; resets on each received chunk).
+    pub read_timeout_secs: u64,
+    /// Maximum per-file download retry attempts (default: 3, range: 1..=10).
+    pub download_retries: u32,
+    /// Maximum visible active worker rows in the multi-line progress panel (default: 5, range: 1..=10).
+    pub progress_slots: usize,
     /// Optional game window width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_width: Option<u32>,
@@ -168,6 +176,9 @@ pub struct Config {
     /// Optional custom Azure Application (Client) ID override (official builds embed one automatically).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_client_id: Option<String>,
+    /// Optional custom CurseForge Core API v1 key override (official builds embed one automatically).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curseforge_api_key: Option<String>,
     /// Default Java configuration template for all instances.
     #[serde(default)]
     pub java: JavaConfig,
@@ -191,11 +202,16 @@ impl Default for Config {
             extra_jvm_args: Vec::new(),
             isolate_versions: true,
             show_game_log: false,
-            max_concurrent_downloads: 16,
+            max_concurrent_downloads: 12,
+            connect_timeout_secs: 15,
+            read_timeout_secs: 30,
+            download_retries: 3,
+            progress_slots: 5,
             window_width: None,
             window_height: None,
             fullscreen: false,
             msa_client_id: None,
+            curseforge_api_key: None,
             java: JavaConfig::default(),
             native_libs: NativeLibsConfig::default(),
             java_path: None,
@@ -222,7 +238,29 @@ impl Config {
             self.schema_version = CONFIG_SCHEMA_VERSION;
         }
         if self.max_concurrent_downloads == 0 {
-            self.max_concurrent_downloads = 16;
+            self.max_concurrent_downloads = 12;
+        } else {
+            self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 64);
+        }
+        if self.connect_timeout_secs == 0 {
+            self.connect_timeout_secs = 15;
+        } else {
+            self.connect_timeout_secs = self.connect_timeout_secs.clamp(1, 300);
+        }
+        if self.read_timeout_secs == 0 {
+            self.read_timeout_secs = 30;
+        } else {
+            self.read_timeout_secs = self.read_timeout_secs.clamp(1, 600);
+        }
+        if self.download_retries == 0 {
+            self.download_retries = 3;
+        } else {
+            self.download_retries = self.download_retries.clamp(1, 10);
+        }
+        if self.progress_slots == 0 {
+            self.progress_slots = 5;
+        } else {
+            self.progress_slots = self.progress_slots.clamp(1, 10);
         }
         if self.java.selection.trim().is_empty() {
             self.java.selection = "auto".to_string();
@@ -266,6 +304,13 @@ impl Config {
                 CommentLocale::En => "# msa_client_id = \"\"  # Built into official releases; override only if needed".into(),
             },
         };
+        let cf_key_line = match &cfg.curseforge_api_key {
+            Some(k) if !k.trim().is_empty() => format!("curseforge_api_key = {}", toml_quote(k)),
+            _ => match lang {
+                CommentLocale::Zh => "# curseforge_api_key = \"\"  # 官方发行版已内置 CurseForge API Key，通常无需填写".into(),
+                CommentLocale::En => "# curseforge_api_key = \"\"  # Built into official releases; override only if needed".into(),
+            },
+        };
         let extra_args_toml = {
             let quoted: Vec<String> = cfg.extra_jvm_args.iter().map(|a| toml_quote(a)).collect();
             format!("[{}]", quoted.join(", "))
@@ -299,8 +344,16 @@ isolate_versions = {isolate}
 # 启动游戏时是否在终端实时输出游戏日志（可用 --with-log / --no-log 临时覆盖）
 show_game_log = {show_log}
 
-# 并发下载最大连接数（1..=64）
+# 并发下载最大连接数（1..=64，默认 12）
 max_concurrent_downloads = {concurrency}
+
+# 连接超时秒数（默认 15）与流式读取空闲超时秒数（默认 30，持续有字节到达不会超时）
+connect_timeout_secs = {connect_timeout}
+read_timeout_secs = {read_timeout}
+
+# 单文件下载最大重试次数（1..=10，默认 3）与多行进度槽位上限（1..=10，默认 5）
+download_retries = {retries}
+progress_slots = {progress_slots}
 
 # 游戏窗口尺寸与全屏设置
 {window_w_line}
@@ -309,6 +362,9 @@ fullscreen = {fullscreen}
 
 # Microsoft OAuth2 Client ID 覆盖项
 {client_id_line}
+
+# CurseForge Core API v1 Key 覆盖项（用于 CurseForge 整合包自动下载）
+{cf_key_line}
 
 # 默认 Java 配置模板（新建实例时会自动复制为实例级 instance.toml 模板）
 [java]
@@ -328,6 +384,10 @@ auto_download = {java_auto_dl}
                 isolate = cfg.isolate_versions,
                 show_log = cfg.show_game_log,
                 concurrency = cfg.max_concurrent_downloads,
+                connect_timeout = cfg.connect_timeout_secs,
+                read_timeout = cfg.read_timeout_secs,
+                retries = cfg.download_retries,
+                progress_slots = cfg.progress_slots,
                 fullscreen = cfg.fullscreen,
                 java_sel = toml_quote(&cfg.java.selection),
                 java_auto_dl = cfg.java.auto_download,
@@ -359,8 +419,16 @@ isolate_versions = {isolate}
 # Stream live game stdout/stderr to the terminal by default (override with --with-log / --no-log)
 show_game_log = {show_log}
 
-# Maximum concurrent downloads (1..=64)
+# Maximum concurrent downloads (1..=64, default: 12)
 max_concurrent_downloads = {concurrency}
+
+# Connection timeout (default: 15s) and streaming idle read timeout (default: 30s; resets per chunk)
+connect_timeout_secs = {connect_timeout}
+read_timeout_secs = {read_timeout}
+
+# Max per-file retry attempts (1..=10, default: 3) and active progress panel rows (1..=10, default: 5)
+download_retries = {retries}
+progress_slots = {progress_slots}
 
 # Game window dimensions and fullscreen preference
 {window_w_line}
@@ -369,6 +437,9 @@ fullscreen = {fullscreen}
 
 # Optional Microsoft OAuth2 Client ID override
 {client_id_line}
+
+# Optional CurseForge Core API v1 key override (for CurseForge modpack downloads)
+{cf_key_line}
 
 # Default Java template (automatically copied into each newly created instance's instance.toml)
 [java]
@@ -388,6 +459,10 @@ auto_download = {java_auto_dl}
                 isolate = cfg.isolate_versions,
                 show_log = cfg.show_game_log,
                 concurrency = cfg.max_concurrent_downloads,
+                connect_timeout = cfg.connect_timeout_secs,
+                read_timeout = cfg.read_timeout_secs,
+                retries = cfg.download_retries,
+                progress_slots = cfg.progress_slots,
                 fullscreen = cfg.fullscreen,
                 java_sel = toml_quote(&cfg.java.selection),
                 java_auto_dl = cfg.java.auto_download,
@@ -447,6 +522,10 @@ auto_download = {java_auto_dl}
             "isolate_versions" => Ok(self.isolate_versions.to_string()),
             "show_game_log" => Ok(self.show_game_log.to_string()),
             "max_concurrent_downloads" => Ok(self.max_concurrent_downloads.to_string()),
+            "connect_timeout_secs" => Ok(self.connect_timeout_secs.to_string()),
+            "read_timeout_secs" => Ok(self.read_timeout_secs.to_string()),
+            "download_retries" => Ok(self.download_retries.to_string()),
+            "progress_slots" => Ok(self.progress_slots.to_string()),
             "window_width" => Ok(self
                 .window_width
                 .map(|v| v.to_string())
@@ -457,6 +536,7 @@ auto_download = {java_auto_dl}
                 .unwrap_or_default()),
             "fullscreen" => Ok(self.fullscreen.to_string()),
             "msa_client_id" => Ok(self.msa_client_id.clone().unwrap_or_default()),
+            "curseforge_api_key" => Ok(self.curseforge_api_key.clone().unwrap_or_default()),
             "native_libs.lwjgl" => Ok(self.native_libs.lwjgl.to_string()),
             "native_libs.lwjgl_path" => Ok(self
                 .native_libs
@@ -549,6 +629,58 @@ auto_download = {java_auto_dl}
                 }
                 self.max_concurrent_downloads = v;
             }
+            "connect_timeout_secs" => {
+                let v: u64 = trimmed.parse().map_err(|_| {
+                    WmlError::Config(format!(
+                        "connect_timeout_secs must be an integer, got '{trimmed}'"
+                    ))
+                })?;
+                if !(1..=300).contains(&v) {
+                    return Err(WmlError::Config(
+                        "connect_timeout_secs must be between 1 and 300".into(),
+                    ));
+                }
+                self.connect_timeout_secs = v;
+            }
+            "read_timeout_secs" => {
+                let v: u64 = trimmed.parse().map_err(|_| {
+                    WmlError::Config(format!(
+                        "read_timeout_secs must be an integer, got '{trimmed}'"
+                    ))
+                })?;
+                if !(1..=600).contains(&v) {
+                    return Err(WmlError::Config(
+                        "read_timeout_secs must be between 1 and 600".into(),
+                    ));
+                }
+                self.read_timeout_secs = v;
+            }
+            "download_retries" => {
+                let v: u32 = trimmed.parse().map_err(|_| {
+                    WmlError::Config(format!(
+                        "download_retries must be an integer, got '{trimmed}'"
+                    ))
+                })?;
+                if !(1..=10).contains(&v) {
+                    return Err(WmlError::Config(
+                        "download_retries must be between 1 and 10".into(),
+                    ));
+                }
+                self.download_retries = v;
+            }
+            "progress_slots" => {
+                let v: usize = trimmed.parse().map_err(|_| {
+                    WmlError::Config(format!(
+                        "progress_slots must be an integer, got '{trimmed}'"
+                    ))
+                })?;
+                if !(1..=10).contains(&v) {
+                    return Err(WmlError::Config(
+                        "progress_slots must be between 1 and 10".into(),
+                    ));
+                }
+                self.progress_slots = v;
+            }
             "window_width" => {
                 self.window_width = parse_opt_u32(key, trimmed)?;
             }
@@ -565,6 +697,14 @@ auto_download = {java_auto_dl}
                 } else {
                     Some(trimmed.to_string())
                 };
+            }
+            "curseforge_api_key" => {
+                self.curseforge_api_key =
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
             }
             "native_libs.lwjgl" => {
                 self.native_libs.lwjgl = <NativeLibMode as FromStr>::from_str(trimmed)?;
@@ -611,10 +751,15 @@ auto_download = {java_auto_dl}
             "isolate_versions",
             "show_game_log",
             "max_concurrent_downloads",
+            "connect_timeout_secs",
+            "read_timeout_secs",
+            "download_retries",
+            "progress_slots",
             "window_width",
             "window_height",
             "fullscreen",
             "msa_client_id",
+            "curseforge_api_key",
             "native_libs.lwjgl",
             "native_libs.lwjgl_path",
             "native_libs.openal",
@@ -667,6 +812,18 @@ fn apply_key_to_toml_doc(doc: &mut DocumentMut, key: &str, cfg: &Config) {
             doc["max_concurrent_downloads"] =
                 toml_edit::value(cfg.max_concurrent_downloads as i64);
         }
+        "connect_timeout_secs" => {
+            doc["connect_timeout_secs"] = toml_edit::value(cfg.connect_timeout_secs as i64);
+        }
+        "read_timeout_secs" => {
+            doc["read_timeout_secs"] = toml_edit::value(cfg.read_timeout_secs as i64);
+        }
+        "download_retries" => {
+            doc["download_retries"] = toml_edit::value(cfg.download_retries as i64);
+        }
+        "progress_slots" => {
+            doc["progress_slots"] = toml_edit::value(cfg.progress_slots as i64);
+        }
         "window_width" => match cfg.window_width {
             Some(w) => doc["window_width"] = toml_edit::value(w as i64),
             None => {
@@ -686,6 +843,12 @@ fn apply_key_to_toml_doc(doc: &mut DocumentMut, key: &str, cfg: &Config) {
             Some(id) => doc["msa_client_id"] = toml_edit::value(id.clone()),
             None => {
                 doc.remove("msa_client_id");
+            }
+        },
+        "curseforge_api_key" => match &cfg.curseforge_api_key {
+            Some(k) => doc["curseforge_api_key"] = toml_edit::value(k.clone()),
+            None => {
+                doc.remove("curseforge_api_key");
             }
         },
         "native_libs.lwjgl" => {
@@ -805,6 +968,44 @@ auto_download = true
         assert!(en_doc.contains("[java]"));
         let parsed_en: Config = toml::from_str(&en_doc).expect("valid en toml");
         assert_eq!(parsed_en.schema_version, 1);
+    }
+
+    #[test]
+    fn toml_edit_preserves_comments_for_download_and_progress_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        let initial = r#"# User download tuning notes
+schema_version = 1
+max_concurrent_downloads = 12 # default parallel streams
+connect_timeout_secs = 15 # TCP/TLS handshake
+read_timeout_secs = 30 # idle read limit
+download_retries = 3 # retry budget
+progress_slots = 5 # active lines
+"#;
+        fs::write(&path, initial).expect("write");
+
+        let c = Config::update_key_in_file(&path, "max_concurrent_downloads", "16", CommentLocale::Zh).unwrap();
+        assert_eq!(c.max_concurrent_downloads, 16);
+        let c = Config::update_key_in_file(&path, "connect_timeout_secs", "20", CommentLocale::Zh).unwrap();
+        assert_eq!(c.connect_timeout_secs, 20);
+        let c = Config::update_key_in_file(&path, "read_timeout_secs", "45", CommentLocale::Zh).unwrap();
+        assert_eq!(c.read_timeout_secs, 45);
+        let c = Config::update_key_in_file(&path, "download_retries", "5", CommentLocale::Zh).unwrap();
+        assert_eq!(c.download_retries, 5);
+        let c = Config::update_key_in_file(&path, "progress_slots", "7", CommentLocale::Zh).unwrap();
+        assert_eq!(c.progress_slots, 7);
+
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("# User download tuning notes"));
+        assert!(raw.contains("max_concurrent_downloads = 16"));
+        assert!(raw.contains("connect_timeout_secs = 20"));
+        assert!(raw.contains("read_timeout_secs = 45"));
+        assert!(raw.contains("download_retries = 5"));
+        assert!(raw.contains("progress_slots = 7"));
+
+        // Out-of-range values are rejected
+        assert!(Config::update_key_in_file(&path, "progress_slots", "20", CommentLocale::Zh).is_err());
+        assert!(Config::update_key_in_file(&path, "download_retries", "0", CommentLocale::Zh).is_err());
     }
 
     #[test]

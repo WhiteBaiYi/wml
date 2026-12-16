@@ -41,6 +41,9 @@ fn capture_env_overrides() -> EnvOverrides {
         msa_client_id: env::var("WML_MSA_CLIENT_ID")
             .ok()
             .filter(|v| !v.trim().is_empty()),
+        curseforge_api_key: env::var("WML_CURSEFORGE_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
         java: env::var("WML_JAVA")
             .ok()
             .filter(|v| !v.trim().is_empty()),
@@ -221,6 +224,7 @@ async fn main() -> ExitCode {
         json: json_mode,
         quiet: cli.quiet,
         no_color,
+        verbose: cli.verbose,
     };
 
     // First-run interactive setup wizard when no config exists in an interactive terminal.
@@ -289,7 +293,10 @@ fn clean_clap_error(err: &clap::Error) -> String {
 }
 
 fn should_auto_bundle(err: &WmlError) -> bool {
-    matches!(err, WmlError::ChecksumMismatch { .. } | WmlError::Launch(_))
+    matches!(
+        err,
+        WmlError::ChecksumMismatch { .. } | WmlError::Launch(_) | WmlError::Network { .. }
+    )
 }
 
 fn report_error(err: &WmlError, json_mode: bool, no_color: bool) {

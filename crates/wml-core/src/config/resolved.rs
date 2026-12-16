@@ -50,6 +50,7 @@ pub struct EnvOverrides {
     pub lang: Option<LanguageSetting>,
     pub dir: Option<PathBuf>,
     pub msa_client_id: Option<String>,
+    pub curseforge_api_key: Option<String>,
     pub java: Option<String>,
     pub max_memory_mb: Option<u32>,
     pub no_color: bool,
@@ -103,10 +104,15 @@ pub struct ResolvedConfig {
     pub isolate_versions: bool,
     pub show_game_log: bool,
     pub max_concurrent_downloads: usize,
+    pub connect_timeout_secs: u64,
+    pub read_timeout_secs: u64,
+    pub download_retries: u32,
+    pub progress_slots: usize,
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
     pub fullscreen: bool,
     pub msa_client_id: Option<String>,
+    pub curseforge_api_key: Option<String>,
     pub java_preference: JavaPreference,
     pub java_auto_download: bool,
     pub prefer_keyring: bool,
@@ -122,6 +128,16 @@ impl ResolvedConfig {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| global.msa_client_id.clone().filter(|s| !s.trim().is_empty()));
+        let curseforge_api_key = env
+            .curseforge_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                global
+                    .curseforge_api_key
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+            });
 
         let env_java = env
             .java
@@ -148,10 +164,15 @@ impl ResolvedConfig {
             isolate_versions: global.isolate_versions,
             show_game_log: global.show_game_log,
             max_concurrent_downloads: global.max_concurrent_downloads.clamp(1, 64),
+            connect_timeout_secs: global.connect_timeout_secs.clamp(1, 300),
+            read_timeout_secs: global.read_timeout_secs.clamp(1, 600),
+            download_retries: global.download_retries.clamp(1, 10),
+            progress_slots: global.progress_slots.clamp(1, 10),
             window_width: global.window_width,
             window_height: global.window_height,
             fullscreen: global.fullscreen,
             msa_client_id,
+            curseforge_api_key,
             java_preference,
             java_auto_download: global.java.auto_download,
             prefer_keyring,

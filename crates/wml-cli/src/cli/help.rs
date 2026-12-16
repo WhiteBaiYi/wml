@@ -447,6 +447,8 @@ fn localized_arg_help(id: &str, arg: &clap::Arg) -> String {
         "include_saves" => "将世界存档 saves/ 一并打包进 overrides/",
         "textures" => "服务器材质包策略（prompt | enabled | disabled）",
         "no_deps" => "跳过自动安装必需的 Modrinth 依赖 Mod",
+        "concurrency" => "临时覆盖本次下载的最大并发数（1..=64）",
+        "timeout" => "临时覆盖本次流式下载的空闲读取超时秒数（1..=600）",
         _ => return arg.get_help().map(|s| s.to_string()).unwrap_or_default(),
     }
     .to_string()

@@ -81,12 +81,14 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           WML_MSA_CLIENT_ID: ${{ secrets.WML_MSA_CLIENT_ID }}
+          WML_CURSEFORGE_API_KEY: ${{ secrets.WML_CURSEFORGE_API_KEY }}
         run: cargo build --release --locked --package wml-cli --bin wml --target ${{ matrix.target }}
 
       - name: Build release binary
         if: matrix.cross_linux_arm != true
         env:
           WML_MSA_CLIENT_ID: ${{ secrets.WML_MSA_CLIENT_ID }}
+          WML_CURSEFORGE_API_KEY: ${{ secrets.WML_CURSEFORGE_API_KEY }}
         run: cargo build --release --locked --package wml-cli --bin wml --target ${{ matrix.target }}
 
       - name: Package ZIP (Unix)

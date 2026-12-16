@@ -112,7 +112,7 @@ pub fn resolve_libraries(
                 .is_none();
 
         if !is_legacy_natives_only {
-            let (rel_path, urls, checksum) = resolve_main_artifact(lib, mirror)?;
+            let (rel_path, urls, checksum, expected_size) = resolve_main_artifact(lib, mirror)?;
             let dest = libraries_dir.join(&rel_path);
 
             if !urls.is_empty() && seen_dl.insert(dest.clone()) {
@@ -121,6 +121,7 @@ pub fn resolve_libraries(
                     dest: dest.clone(),
                     checksum,
                     label: lib.name.clone(),
+                    expected_size,
                 });
             }
 
@@ -171,6 +172,7 @@ pub fn resolve_libraries(
                             dest: dest.clone(),
                             checksum: artifact.sha1.clone().map(Checksum::Sha1),
                             label: format!("{}:{}", lib.name, classifier),
+                            expected_size: artifact.size,
                         });
                     }
 
@@ -197,7 +199,7 @@ pub fn resolve_libraries(
 fn resolve_main_artifact(
     lib: &Library,
     mirror: &MirrorConfig,
-) -> Result<(String, Vec<String>, Option<Checksum>)> {
+) -> Result<(String, Vec<String>, Option<Checksum>, Option<u64>)> {
     if let Some(artifact) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) {
         let rel_path = match &artifact.path {
             Some(p) if !p.is_empty() => p.clone(),
@@ -214,13 +216,18 @@ fn resolve_main_artifact(
             // Some Forge/NeoForge libraries leave `url` empty when bundled inside the installer jar.
             urls.extend(fallback_maven_urls(&rel_path, lib.url.as_deref(), mirror));
         }
-        return Ok((rel_path, urls, artifact.sha1.clone().map(Checksum::Sha1)));
+        return Ok((
+            rel_path,
+            urls,
+            artifact.sha1.clone().map(Checksum::Sha1),
+            artifact.size,
+        ));
     }
 
     let coord = MavenCoordinate::parse(&lib.name)?;
     let rel_path = coord.relative_path();
     let urls = fallback_maven_urls(&rel_path, lib.url.as_deref(), mirror);
-    Ok((rel_path, urls, None))
+    Ok((rel_path, urls, None, None))
 }
 
 pub fn fallback_maven_urls(

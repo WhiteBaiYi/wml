@@ -88,6 +88,15 @@ pub enum LogStream {
     Stderr,
 }
 
+/// Structured failure detail for a single file within a download batch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadFailureDetail {
+    pub label: String,
+    pub url: String,
+    pub attempts: u32,
+    pub error: CoreError,
+}
+
 /// Structured, language-agnostic progress and runtime event stream pushed via [`crate::events::EventSink`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -105,17 +114,57 @@ pub enum CoreEvent {
         downloaded_bytes: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         total_bytes: Option<u64>,
+        speed_bps: u64,
+        attempt: u32,
+        max_attempts: u32,
         finished: bool,
     },
-    BatchProgress {
-        task_id: u64,
-        code: String,
-        completed: usize,
-        total: usize,
+    BatchStarted {
+        batch_id: u64,
+        stage_kind: String,
+        total_items: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        concurrency: usize,
+    },
+    WorkerSlotUpdated {
+        batch_id: u64,
+        slot: usize,
+        label: String,
         downloaded_bytes: u64,
-        current_label: String,
-        cached: bool,
-        finished: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+        attempt: u32,
+        max_attempts: u32,
+    },
+    WorkerSlotCleared {
+        batch_id: u64,
+        slot: usize,
+    },
+    BatchProgress {
+        batch_id: u64,
+        completed_items: usize,
+        total_items: usize,
+        downloaded_bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eta_secs: Option<u64>,
+        failed_items: usize,
+        retrying_items: usize,
+    },
+    BatchFinished {
+        batch_id: u64,
+        stage_kind: String,
+        downloaded_items: usize,
+        cached_items: usize,
+        failed_items: usize,
+        total_bytes: u64,
+        elapsed_ms: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failures: Vec<DownloadFailureDetail>,
     },
     ItemCompleted {
         code: String,
