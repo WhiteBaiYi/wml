@@ -10,7 +10,7 @@ use tracing::info;
 use crate::config::{atomic_write_str, StoragePaths};
 use crate::download::{Checksum, DownloadTask, Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
-use crate::events::{params_from, EventSink, EventSinkExt};
+use crate::events::{params_from, EventSink, EventSinkExt, StageTracker};
 use crate::minecraft::assets::ensure_assets;
 use crate::minecraft::libraries::{extract_natives, resolve_libraries};
 use crate::minecraft::manifest::VersionManifest;
@@ -424,6 +424,35 @@ pub async fn ensure_version_files(
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
 ) -> Result<()> {
+    let stages = StageTracker::new(3);
+    ensure_version_files_with_stages(
+        version,
+        minecraft_version,
+        instance_name,
+        paths,
+        game_dir,
+        downloader,
+        mirror,
+        sink,
+        &stages,
+    )
+    .await
+}
+
+/// Same as [`ensure_version_files`], advancing a shared [`StageTracker`] so nested workflows
+/// emit strictly monotonic stage numbers.
+#[allow(clippy::too_many_arguments)]
+pub async fn ensure_version_files_with_stages(
+    version: &VersionMetadata,
+    minecraft_version: &str,
+    instance_name: &str,
+    paths: &StoragePaths,
+    game_dir: &Path,
+    downloader: &Downloader,
+    mirror: &MirrorConfig,
+    sink: &dyn EventSink,
+    stages: &StageTracker,
+) -> Result<()> {
     let inst_dir = paths.version_dir(instance_name);
     fs::create_dir_all(&inst_dir).map_err(|e| WmlError::io_path(&inst_dir, e))?;
 
@@ -445,6 +474,7 @@ pub async fn ensure_version_files(
                 dest: client_jar,
                 checksum: client_dl.sha1.clone().map(Checksum::Sha1),
                 label: format!("client-{minecraft_version}.jar"),
+                expected_size: client_dl.size,
             })
             .await?;
     }
@@ -464,6 +494,7 @@ pub async fn ensure_version_files(
                 dest,
                 checksum: Some(Checksum::Sha1(log_client.file.sha1.clone())),
                 label: format!("log-config:{}", log_client.file.id),
+                expected_size: (log_client.file.size > 0).then_some(log_client.file.size),
             })
             .await?;
     }
@@ -471,20 +502,18 @@ pub async fn ensure_version_files(
     // Step: Resolve & download libraries for this OS/arch.
     let rule_ctx = RuleContext::current();
     let resolved = resolve_libraries(version, &paths.libraries_dir(), &rule_ctx, mirror)?;
-    sink.stage_with(
-        0,
-        0,
+    stages.next_with(
+        sink,
         "download_libraries",
         params_from([("count", resolved.download_tasks.len().to_string())]),
     );
     info!(count = resolved.download_tasks.len(), "ensuring libraries");
-    let lib_stats = downloader
+    let _lib_stats = downloader
         .download_many("download_libraries", resolved.download_tasks, sink)
         .await?;
-    sink.completed("batch_download", lib_stats.to_params("libraries"));
 
     // Step: Extract version-specific native shared libraries.
-    sink.stage(0, 0, "extract_natives");
+    stages.next(sink, "extract_natives");
     let natives_dir = inst_dir.join("natives");
     let extracted = extract_natives(&resolved.native_jars, &natives_dir)?;
     info!(extracted, dir = %natives_dir.display(), "extracted native libraries");
@@ -497,7 +526,7 @@ pub async fn ensure_version_files(
     );
 
     // Step: Download assets + handle legacy/pre-1.6 virtual/resources mapping.
-    sink.stage(0, 0, "download_assets");
+    stages.next(sink, "download_assets");
     ensure_assets(version, paths, game_dir, downloader, mirror, sink).await?;
 
     Ok(())

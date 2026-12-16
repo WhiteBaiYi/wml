@@ -257,6 +257,7 @@ pub async fn install_forgelike(
                 dest: installer_path.clone(),
                 checksum: None,
                 label: installer_filename.clone(),
+                expected_size: None,
             },
             sink,
         )
@@ -309,10 +310,9 @@ pub async fn install_forgelike(
         };
         let rule_ctx = RuleContext::current();
         let resolved = resolve_libraries(&dummy, &paths.libraries_dir(), &rule_ctx, mirror)?;
-        let tool_stats = downloader
+        let _tool_stats = downloader
             .download_many("download_loader_tools", resolved.download_tasks, sink)
             .await?;
-        sink.completed("batch_download", tool_stats.to_params("loader_tools"));
     }
 
     // Run client-side processors (required for 1.13+ Forge and all NeoForge)
@@ -368,11 +368,13 @@ pub async fn install_forgelike(
                 skipped += 1;
                 continue;
             }
-            sink.stage_with(
-                idx + 1,
-                total_procs,
+            sink.notice_info(
                 "run_loader_processor",
-                params_from([("processor", short_jar.to_string())]),
+                params_from([
+                    ("index", (idx + 1).to_string()),
+                    ("total", total_procs.to_string()),
+                    ("processor", short_jar.to_string()),
+                ]),
             );
             run_processor(proc, &data_map, &paths.libraries_dir(), &java.path, kind).await?;
             executed += 1;

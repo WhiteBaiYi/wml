@@ -1,8 +1,10 @@
 pub mod bundle;
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Local;
 use tracing_subscriber::fmt::writer::MakeWriter;
@@ -11,6 +13,82 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::error::{Result, WmlError};
+
+type StderrSuspendHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+static PROGRESS_PANEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STDERR_VERBOSE_ENABLED: AtomicBool = AtomicBool::new(false);
+static STDERR_SUSPEND_HOOK: OnceLock<Mutex<Option<StderrSuspendHook>>> = OnceLock::new();
+
+fn suspend_hook_slot() -> &'static Mutex<Option<StderrSuspendHook>> {
+    STDERR_SUSPEND_HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers (or clears) a frontend callback invoked when `tracing` writes to `stderr`
+/// while an active multi-line progress panel is rendered.
+///
+/// - During an active progress panel, `WARN`/`INFO` logs continue to be written to `wml.log`
+///   and are suppressed on `stderr` unless the user explicitly passed `-v`/`-vv`.
+/// - When `-v`/`-vv` IS enabled during an active progress panel, output is routed through the
+///   registered hook (e.g. `MultiProgress::suspend`) so terminal rows are never corrupted.
+pub fn set_progress_stderr_bridge(active: bool, hook: Option<StderrSuspendHook>) {
+    if let Ok(mut guard) = suspend_hook_slot().lock() {
+        *guard = if active { hook } else { None };
+    }
+    PROGRESS_PANEL_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+struct ProgressSafeStderrWriter {
+    buf: Vec<u8>,
+}
+
+impl Write for ProgressSafeStderrWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::take(&mut self.buf);
+        if PROGRESS_PANEL_ACTIVE.load(Ordering::SeqCst) {
+            if !STDERR_VERBOSE_ENABLED.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let hook = suspend_hook_slot().lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = hook {
+                cb(&text);
+                return Ok(());
+            }
+        }
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(&bytes);
+        let _ = stderr.flush();
+        Ok(())
+    }
+}
+
+impl Drop for ProgressSafeStderrWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProgressSafeStderrMakeWriter;
+
+impl<'a> MakeWriter<'a> for ProgressSafeStderrMakeWriter {
+    type Writer = ProgressSafeStderrWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ProgressSafeStderrWriter {
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
 
 struct SharedFileWriter {
     file: std::sync::Arc<Mutex<File>>,
@@ -79,6 +157,8 @@ pub fn init_logging(
         .with_writer(SharedFileMakeWriter { file: shared })
         .with_filter(file_filter);
 
+    STDERR_VERBOSE_ENABLED.store(!quiet && verbosity >= 1, Ordering::SeqCst);
+
     let stderr_directive = if quiet {
         "off"
     } else {
@@ -93,7 +173,7 @@ pub fn init_logging(
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_ansi(!no_color)
         .with_target(verbosity >= 2)
-        .with_writer(std::io::stderr)
+        .with_writer(ProgressSafeStderrMakeWriter)
         .with_filter(stderr_filter);
 
     let _ = tracing_subscriber::registry()

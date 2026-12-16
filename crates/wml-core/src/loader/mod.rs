@@ -11,12 +11,14 @@ use crate::config::{
 };
 use crate::download::{Checksum, DownloadTask, Downloader, MirrorConfig};
 use crate::error::{Result, WmlError};
-use crate::events::{format_bytes, format_speed, params_from, EventSink, EventSinkExt};
+use crate::events::{
+    format_bytes, format_speed, params_from, EventSink, EventSinkExt, StageTracker,
+};
 use crate::loader::fabric::{fetch_fabric_like_profile, list_fabric_like_versions};
 use crate::loader::forgelike::{install_forgelike, list_forge_versions, list_neoforge_versions};
 use crate::minecraft::{
-    ensure_version_files, fetch_vanilla_metadata, validate_instance_name, InstallState, Instance,
-    InstanceRegistry, LoaderKind, VersionMetadata,
+    ensure_version_files_with_stages, fetch_vanilla_metadata, validate_instance_name, InstallState,
+    Instance, InstanceRegistry, LoaderKind, VersionMetadata,
 };
 
 pub use fabric::LoaderVersionSummary;
@@ -67,18 +69,36 @@ pub async fn install_instance(
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
 ) -> Result<Instance> {
+    let stages = StageTracker::new(install_step_count(req.loader));
+    install_instance_with_stages(
+        req, paths, config, state, registry, downloader, mirror, sink, &stages,
+    )
+    .await
+}
+
+/// Same as [`install_instance`], advancing a shared [`StageTracker`] so parent workflows (such as
+/// modpack installation) keep strictly monotonic `[step/total]` numbering.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_instance_with_stages(
+    req: &InstallRequest<'_>,
+    paths: &StoragePaths,
+    config: &Config,
+    state: &mut LauncherState,
+    registry: &mut InstanceRegistry,
+    downloader: &Downloader,
+    mirror: &MirrorConfig,
+    sink: &dyn EventSink,
+    stages: &StageTracker,
+) -> Result<Instance> {
     paths.ensure_base_dirs()?;
 
     for alias in req.aliases {
         crate::minecraft::instance::validate_alias(alias)?;
     }
 
-    let total_steps = install_step_count(req.loader);
-
-    // Step 1: Fetch vanilla manifest & version metadata
-    sink.stage_with(
-        1,
-        total_steps,
+    // Step: Fetch vanilla manifest & version metadata
+    stages.next_with(
+        sink,
         "fetch_manifest",
         params_from([("version", req.mc_version.to_string())]),
     );
@@ -177,7 +197,7 @@ pub async fn install_instance(
         downloader,
         mirror,
         sink,
-        total_steps,
+        stages,
     )
     .await;
 
@@ -195,7 +215,7 @@ pub async fn install_instance(
     };
 
     // Final Step: Mark instance Ready, generate `instance.toml` from global `[java]` template, and persist metadata
-    sink.stage(total_steps, total_steps, "finalize_instance");
+    stages.next(sink, "finalize_instance");
     if let Ok(entry) = registry.get_mut(&instance_name) {
         entry.state = InstallState::Ready;
         entry.loader_version = resolved_loader_ver;
@@ -244,13 +264,13 @@ async fn execute_install_stages(
     downloader: &Downloader,
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
-    total_steps: usize,
+    stages: &StageTracker,
 ) -> Result<(Option<String>, VersionMetadata)> {
     let inst_dir = paths.version_dir(instance_name);
     fs::create_dir_all(&inst_dir).map_err(|e| WmlError::io_path(&inst_dir, e))?;
 
-    // Step 2: Download vanilla client JAR (needed early for Forge/NeoForge processors)
-    sink.stage(2, total_steps, "download_client_jar");
+    // Step: Download vanilla client JAR (needed early for Forge/NeoForge processors)
+    stages.next(sink, "download_client_jar");
     let client_jar = inst_dir.join(format!("{resolved_mc_version}.jar"));
     if let Some(client_dl) = vanilla_meta
         .downloads
@@ -270,6 +290,7 @@ async fn execute_install_stages(
                     dest: client_jar.clone(),
                     checksum: client_dl.sha1.clone().map(Checksum::Sha1),
                     label: label.clone(),
+                    expected_size: client_dl.size,
                 },
                 sink,
             )
@@ -288,13 +309,12 @@ async fn execute_install_stages(
         );
     }
 
-    // Optional Step 3: Install Mod Loader
+    // Optional Step: Install Mod Loader
     let (resolved_loader_ver, final_meta) = match req.loader {
         LoaderKind::Vanilla => (None, vanilla_meta),
         LoaderKind::Fabric | LoaderKind::Quilt => {
-            sink.stage_with(
-                3,
-                total_steps,
+            stages.next_with(
+                sink,
                 "install_loader",
                 params_from([("loader", req.loader.to_string())]),
             );
@@ -318,9 +338,8 @@ async fn execute_install_stages(
             (Some(ver), merged)
         }
         LoaderKind::Forge | LoaderKind::NeoForge => {
-            sink.stage_with(
-                3,
-                total_steps,
+            stages.next_with(
+                sink,
                 "install_loader",
                 params_from([("loader", req.loader.to_string())]),
             );
@@ -361,7 +380,7 @@ async fn execute_install_stages(
     };
 
     // Steps for libraries, natives extraction, and game assets
-    ensure_version_files(
+    ensure_version_files_with_stages(
         &final_meta,
         resolved_mc_version,
         instance_name,
@@ -370,6 +389,7 @@ async fn execute_install_stages(
         downloader,
         mirror,
         sink,
+        stages,
     )
     .await?;
 
@@ -490,8 +510,9 @@ pub async fn upgrade_instance_loader(
     let backup_path = instance.instance_dir(paths).join("version.json.bak");
     let backup_bytes = backup_version_json(&version_json_path, &backup_path)?;
 
+    let stages = StageTracker::new(5);
     let upgrade_res: Result<(String, VersionMetadata)> = async {
-        sink.stage(1, 5, "fetch_manifest");
+        stages.next(sink, "fetch_manifest");
         let (resolved_mc, vanilla_meta) =
             fetch_vanilla_metadata(&instance.minecraft_version, downloader, mirror).await?;
         let inst_dir = instance.instance_dir(paths);
@@ -513,13 +534,13 @@ pub async fn upgrade_instance_loader(
                     dest: client_jar.clone(),
                     checksum: client_dl.sha1.clone().map(Checksum::Sha1),
                     label: format!("client-{resolved_mc}.jar"),
+                    expected_size: client_dl.size,
                 })
                 .await?;
         }
 
-        sink.stage_with(
-            2,
-            5,
+        stages.next_with(
+            sink,
             "upgrade_loader",
             params_from([
                 ("loader", instance.loader.to_string()),
@@ -572,7 +593,7 @@ pub async fn upgrade_instance_loader(
         };
 
         let game_dir = instance.game_dir(paths, config.isolate_versions);
-        ensure_version_files(
+        ensure_version_files_with_stages(
             &final_meta,
             &resolved_mc,
             &instance.name,
@@ -581,6 +602,7 @@ pub async fn upgrade_instance_loader(
             downloader,
             mirror,
             sink,
+            &stages,
         )
         .await?;
 

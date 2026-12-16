@@ -232,14 +232,42 @@ pub async fn install_official_java_runtime(
     downloader: &Downloader,
     sink: &dyn EventSink,
 ) -> Result<(ManagedRuntimeRecord, JavaRuntime)> {
+    install_official_java_runtime_inner(spec, paths, downloader, sink, true).await
+}
+
+/// Same as [`install_official_java_runtime`], but reports sub-notices instead of resetting
+/// top-level `[step/total]` stages when invoked inside a parent installation or launch flow.
+pub(crate) async fn install_official_java_runtime_nested(
+    spec: &str,
+    paths: &StoragePaths,
+    downloader: &Downloader,
+    sink: &dyn EventSink,
+) -> Result<(ManagedRuntimeRecord, JavaRuntime)> {
+    install_official_java_runtime_inner(spec, paths, downloader, sink, false).await
+}
+
+async fn install_official_java_runtime_inner(
+    spec: &str,
+    paths: &StoragePaths,
+    downloader: &Downloader,
+    sink: &dyn EventSink,
+    emit_stages: bool,
+) -> Result<(ManagedRuntimeRecord, JavaRuntime)> {
     let component = resolve_component_for_spec(spec)?;
 
-    sink.stage_with(
-        1,
-        3,
-        "fetch_java_catalog",
-        params_from([("component", component.clone())]),
-    );
+    if emit_stages {
+        sink.stage_with(
+            1,
+            3,
+            "fetch_java_catalog",
+            params_from([("component", component.clone())]),
+        );
+    } else {
+        sink.notice_info(
+            "fetch_java_catalog",
+            params_from([("component", component.clone())]),
+        );
+    }
     let products: JavaRuntimeProducts = downloader.get_json(MOJANG_JAVA_RUNTIMES_URL).await?;
 
     let platform_keys = current_mojang_platform_keys();
@@ -272,6 +300,7 @@ pub async fn install_official_java_runtime(
             dest: manifest_cache.clone(),
             checksum: Some(Checksum::Sha1(release.manifest.sha1.clone())),
             label: format!("java-manifest:{component}"),
+            expected_size: (release.manifest.size > 0).then_some(release.manifest.size),
         })
         .await?;
 
@@ -307,6 +336,7 @@ pub async fn install_official_java_runtime(
                     dest: dest.clone(),
                     checksum: Some(Checksum::Sha1(downloads.raw.sha1.clone())),
                     label: rel_path.clone(),
+                    expected_size: (downloads.raw.size > 0).then_some(downloads.raw.size),
                 });
                 if *executable {
                     executable_paths.push(dest);
@@ -318,19 +348,22 @@ pub async fn install_official_java_runtime(
         }
     }
 
-    sink.stage_with(
-        2,
-        3,
-        "download_java_runtime",
-        params_from([("count", download_tasks.len().to_string())]),
-    );
-    let stats = downloader
+    if emit_stages {
+        sink.stage_with(
+            2,
+            3,
+            "download_java_runtime",
+            params_from([("count", download_tasks.len().to_string())]),
+        );
+    }
+    let _stats = downloader
         .download_many("download_java_runtime", download_tasks, sink)
         .await?;
-    sink.completed("batch_download", stats.to_params("java_runtime"));
 
     // Apply executable permissions on Unix and create symlinks.
-    sink.stage(3, 3, "finalize_java_runtime");
+    if emit_stages {
+        sink.stage(3, 3, "finalize_java_runtime");
+    }
     apply_executable_bits(&executable_paths)?;
     apply_runtime_links(&links)?;
 

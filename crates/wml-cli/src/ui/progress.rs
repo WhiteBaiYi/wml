@@ -1,53 +1,82 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use wml_core::events::{
-    format_bytes, format_duration, format_speed, truncate_label, CoreEvent, EventSink, LogStream,
-    NoticeLevel,
+    format_bytes, format_duration, format_eta, format_speed, truncate_label, CoreEvent,
+    DownloadFailureDetail, EventSink, LogStream, NoticeLevel,
 };
+use wml_core::log::set_progress_stderr_bridge;
 
 use crate::i18n::is_zh;
 use crate::render::render_notice;
 
-/// Terminal [`EventSink`] backed by `indicatif` on `stderr`, rendering structured [`CoreEvent`]s
-/// into localized Chinese/English progress output while keeping `stdout` clean for `--json`.
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+struct ActiveBatchPanel {
+    batch_id: u64,
+    multi: MultiProgress,
+    summary_bar: ProgressBar,
+    slot_bars: Vec<ProgressBar>,
+    slot_count: usize,
+    total_bytes: Option<u64>,
+    frame_tick: usize,
+}
+
+/// Terminal [`EventSink`] backed by `indicatif::MultiProgress` on `stderr`, rendering structured
+/// [`CoreEvent`]s into a fixed-slot multi-line live progress panel while keeping `stdout` clean
+/// for `--json` and protecting terminal output from tracing log collisions.
 pub struct IndicatifEventSink {
     silent: bool,
+    animate: bool,
     color: bool,
+    verbose: u8,
+    progress_slots: usize,
     total_steps: AtomicUsize,
     current_step: AtomicUsize,
     started_at: Instant,
-    bars: Mutex<HashMap<u64, (ProgressBar, Instant)>>,
+    single_bars: Mutex<HashMap<u64, (ProgressBar, Instant)>>,
+    active_batch: Mutex<Option<ActiveBatchPanel>>,
 }
 
 impl IndicatifEventSink {
-    pub fn new(total_steps: usize, silent: bool, no_color: bool) -> Self {
+    pub fn new(
+        total_steps: usize,
+        silent: bool,
+        no_color: bool,
+        progress_slots: usize,
+        verbose: u8,
+    ) -> Self {
         let is_tty = std::io::stderr().is_terminal();
+        let animate = !silent && is_tty;
         Self {
             silent,
-            color: !silent && !no_color && is_tty,
+            animate,
+            color: animate && !no_color,
+            verbose,
+            progress_slots: progress_slots.clamp(1, 10),
             total_steps: AtomicUsize::new(total_steps),
             current_step: AtomicUsize::new(0),
             started_at: Instant::now(),
-            bars: Mutex::new(HashMap::new()),
+            single_bars: Mutex::new(HashMap::new()),
+            active_batch: Mutex::new(None),
         }
     }
 
     fn make_bytes_bar(&self, total_bytes: Option<u64>, label: &str) -> ProgressBar {
-        if self.silent {
+        if !self.animate {
             return ProgressBar::hidden();
         }
         let pb = match total_bytes {
             Some(len) if len > 0 => {
                 let pb = ProgressBar::with_draw_target(Some(len), ProgressDrawTarget::stderr());
                 let tmpl = if self.color {
-                    "  {msg} [{bar:28.cyan/blue}] {percent:>3}% {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})"
+                    "  {msg} [{bar:26.cyan/blue}] {percent:>3}% {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
                 } else {
-                    "  {msg} [{bar:28}] {percent:>3}% {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})"
+                    "  {msg} [{bar:26}] {percent:>3}% {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})"
                 };
                 let style = ProgressStyle::with_template(tmpl)
                     .unwrap_or_else(|_| ProgressStyle::default_bar())
@@ -69,22 +98,172 @@ impl IndicatifEventSink {
         pb
     }
 
-    fn make_batch_bar(&self, total_items: u64, title: &str) -> ProgressBar {
-        if self.silent {
-            return ProgressBar::hidden();
+    fn start_batch_panel(
+        &self,
+        batch_id: u64,
+        stage_kind: &str,
+        total_items: usize,
+        total_bytes: Option<u64>,
+        concurrency: usize,
+    ) {
+        if !self.animate {
+            return;
         }
-        let pb = ProgressBar::with_draw_target(Some(total_items), ProgressDrawTarget::stderr());
-        let tmpl = if self.color {
-            "  [{bar:28.cyan/blue}] {pos}/{len} ({percent:>3}%) · {msg}"
+
+        let slot_count = concurrency.min(self.progress_slots).max(1);
+        let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr());
+
+        let bar_len = total_bytes.filter(|&b| b > 0).unwrap_or(total_items.max(1) as u64);
+        let summary_bar = multi.add(ProgressBar::new(bar_len));
+        let summary_tmpl = if self.color {
+            "  [{bar:26.cyan/blue}] {percent:>3}% · {msg}"
         } else {
-            "  [{bar:28}] {pos}/{len} ({percent:>3}%) - {msg}"
+            "  [{bar:26}] {percent:>3}% - {msg}"
         };
-        let style = ProgressStyle::with_template(tmpl)
+        let summary_style = ProgressStyle::with_template(summary_tmpl)
             .unwrap_or_else(|_| ProgressStyle::default_bar())
             .progress_chars("=> ");
-        pb.set_style(style);
-        pb.set_message(title.to_string());
-        pb
+        summary_bar.set_style(summary_style);
+        summary_bar.set_message(format!(
+            "{} 0/{total_items}",
+            format_batch_title(stage_kind)
+        ));
+
+        let slot_style = ProgressStyle::with_template("{msg}")
+            .unwrap_or_else(|_| ProgressStyle::default_spinner());
+        let mut slot_bars = Vec::with_capacity(slot_count);
+        for slot in 0..slot_count {
+            let sb = multi.add(ProgressBar::new_spinner());
+            sb.set_style(slot_style.clone());
+            sb.set_message(format_idle_slot(slot, slot_count, self.color));
+            slot_bars.push(sb);
+        }
+
+        // Prevent tracing WARN/INFO from smearing the live multi-line panel on stderr.
+        // Logs still go to `wml.log` in full; `-v`/`-vv` prints safely via `MultiProgress::suspend`.
+        if self.verbose > 0 {
+            let mp_for_log = multi.clone();
+            set_progress_stderr_bridge(
+                true,
+                Some(Arc::new(move |line: &str| {
+                    let _ = mp_for_log.suspend(|| {
+                        eprint!("{line}");
+                    });
+                })),
+            );
+        } else {
+            set_progress_stderr_bridge(true, None);
+        }
+
+        if let Ok(mut guard) = self.active_batch.lock() {
+            *guard = Some(ActiveBatchPanel {
+                batch_id,
+                multi,
+                summary_bar,
+                slot_bars,
+                slot_count,
+                total_bytes,
+                frame_tick: 0,
+            });
+        }
+    }
+
+    fn clear_active_batch(&self) {
+        if let Ok(mut guard) = self.active_batch.lock() {
+            if let Some(panel) = guard.take() {
+                for sb in panel.slot_bars {
+                    sb.finish_and_clear();
+                }
+                panel.summary_bar.finish_and_clear();
+                let _ = panel.multi.clear();
+            }
+        }
+        set_progress_stderr_bridge(false, None);
+    }
+
+    fn println_safe(&self, line: &str) {
+        if let Ok(guard) = self.active_batch.lock() {
+            if let Some(panel) = guard.as_ref() {
+                let _ = panel.multi.println(line);
+                return;
+            }
+        }
+        eprintln!("{line}");
+    }
+
+    fn print_batch_summary(
+        &self,
+        stage_kind: &str,
+        downloaded_items: usize,
+        cached_items: usize,
+        failed_items: usize,
+        total_bytes: u64,
+        elapsed_ms: u64,
+        failures: &[DownloadFailureDetail],
+    ) {
+        if self.silent {
+            return;
+        }
+        let zh = is_zh();
+        let cat = format_batch_category(stage_kind);
+        let elapsed = Duration::from_millis(elapsed_ms);
+        let dur_str = format_duration(elapsed);
+        let bytes_str = format_bytes(total_bytes);
+        let speed_str = format_speed(total_bytes, elapsed);
+
+        let body = if failed_items > 0 {
+            if zh {
+                format!(
+                    "{cat}: 新下载 {downloaded_items} 项 ({bytes_str}, {speed_str})，缓存命中 {cached_items} 项，失败 {failed_items} 项，耗时 {dur_str}"
+                )
+            } else {
+                format!(
+                    "{cat}: {downloaded_items} downloaded ({bytes_str}, {speed_str}), {cached_items} cached, {failed_items} failed, {dur_str}"
+                )
+            }
+        } else if downloaded_items == 0 && cached_items > 0 {
+            if zh {
+                format!("{cat}: 缓存命中 {cached_items} 项（全部就绪，耗时 {dur_str}）")
+            } else {
+                format!("{cat}: {cached_items} cached (all up to date, {dur_str})")
+            }
+        } else if cached_items == 0 {
+            if zh {
+                format!("{cat}: 新下载 {downloaded_items} 项 ({bytes_str}, {speed_str})，耗时 {dur_str}")
+            } else {
+                format!("{cat}: {downloaded_items} downloaded ({bytes_str}, {speed_str}), {dur_str}")
+            }
+        } else if zh {
+            format!(
+                "{cat}: 新下载 {downloaded_items} 项 ({bytes_str}, {speed_str})，缓存命中 {cached_items} 项，耗时 {dur_str}"
+            )
+        } else {
+            format!(
+                "{cat}: {downloaded_items} downloaded ({bytes_str}, {speed_str}), {cached_items} cached, {dur_str}"
+            )
+        };
+
+        if failed_items > 0 {
+            if self.color {
+                eprintln!("  \x1b[1;31m✗\x1b[0m {body}");
+            } else {
+                eprintln!("  [fail] {body}");
+            }
+        } else if self.color {
+            eprintln!("  \x1b[32m✓\x1b[0m {body}");
+        } else {
+            eprintln!("  [ok] {body}");
+        }
+
+        if !failures.is_empty() {
+            print_failure_details(failures, self.color);
+        }
+    }
+}
+
+impl Drop for IndicatifEventSink {
+    fn drop(&mut self) {
+        self.clear_active_batch();
     }
 }
 
@@ -102,11 +281,12 @@ impl EventSink for IndicatifEventSink {
                 }
                 if code == "game_launching" {
                     let msg = format_stage_label(&code, &params);
-                    if self.color {
-                        eprintln!("\x1b[1;36m▸\x1b[0m \x1b[1m{msg}\x1b[0m");
+                    let line = if self.color {
+                        format!("\x1b[1;36m▸\x1b[0m \x1b[1m{msg}\x1b[0m")
                     } else {
-                        eprintln!("▸ {msg}");
-                    }
+                        format!("▸ {msg}")
+                    };
+                    self.println_safe(&line);
                     return;
                 }
                 let effective_step = if step > 0 {
@@ -122,109 +302,220 @@ impl EventSink for IndicatifEventSink {
                     self.total_steps.load(Ordering::SeqCst).max(effective_step)
                 };
                 let title = format_stage_label(&code, &params);
-                if effective_total > 0 {
+                let line = if effective_total > 0 {
                     if self.color {
-                        eprintln!(
+                        format!(
                             "\x1b[1;36m[{effective_step}/{effective_total}]\x1b[0m \x1b[1m{title}\x1b[0m"
-                        );
+                        )
                     } else {
-                        eprintln!("[{effective_step}/{effective_total}] {title}");
+                        format!("[{effective_step}/{effective_total}] {title}")
                     }
                 } else if self.color {
-                    eprintln!("\x1b[1;36m▸\x1b[0m \x1b[1m{title}\x1b[0m");
+                    format!("\x1b[1;36m▸\x1b[0m \x1b[1m{title}\x1b[0m")
                 } else {
-                    eprintln!("▸ {title}");
-                }
+                    format!("▸ {title}")
+                };
+                self.println_safe(&line);
             }
             CoreEvent::TransferProgress {
                 task_id,
                 label,
                 downloaded_bytes,
                 total_bytes,
-                finished,
-            } => {
-                if finished {
-                    if let Ok(mut guard) = self.bars.lock() {
-                        if let Some((pb, _)) = guard.remove(&task_id) {
-                            pb.finish_and_clear();
-                        }
-                    }
-                } else if let Ok(mut guard) = self.bars.lock() {
-                    let entry = guard
-                        .entry(task_id)
-                        .or_insert_with(|| (self.make_bytes_bar(total_bytes, &label), Instant::now()));
-                    entry.0.set_position(downloaded_bytes);
-                }
-            }
-            CoreEvent::BatchProgress {
-                task_id,
-                code,
-                completed,
-                total,
-                downloaded_bytes,
-                current_label,
+                attempt,
+                max_attempts,
                 finished,
                 ..
             } => {
+                if !self.animate {
+                    return;
+                }
                 if finished {
-                    if let Ok(mut guard) = self.bars.lock() {
+                    if let Ok(mut guard) = self.single_bars.lock() {
                         if let Some((pb, _)) = guard.remove(&task_id) {
                             pb.finish_and_clear();
                         }
-                    }
-                } else if let Ok(mut guard) = self.bars.lock() {
-                    let title = format_batch_title(&code);
-                    let entry = guard
-                        .entry(task_id)
-                        .or_insert_with(|| (self.make_batch_bar(total as u64, title), Instant::now()));
-                    if !current_label.is_empty() {
-                        let speed = format_speed(downloaded_bytes, entry.1.elapsed());
-                        let short = truncate_label(&current_label, 30);
-                        if downloaded_bytes > 0 {
-                            entry.0.set_message(format!(
-                                "{} ({speed}) · {short}",
-                                format_bytes(downloaded_bytes)
-                            ));
-                        } else {
-                            let tag = if is_zh() { "校验缓存" } else { "cached" };
-                            entry.0.set_message(format!("{tag} · {short}"));
+                        if guard.is_empty() {
+                            set_progress_stderr_bridge(false, None);
                         }
                     }
-                    entry.0.set_position(completed as u64);
+                } else if let Ok(mut guard) = self.single_bars.lock() {
+                    if guard.is_empty() && self.verbose == 0 {
+                        set_progress_stderr_bridge(true, None);
+                    }
+                    let entry = guard
+                        .entry(task_id)
+                        .or_insert_with(|| (self.make_bytes_bar(total_bytes, &label), Instant::now()));
+                    let retry_tag = format_retry_badge(attempt, max_attempts, self.color);
+                    let display = if retry_tag.is_empty() {
+                        truncate_label(&label, 28)
+                    } else {
+                        format!("{} {retry_tag}", truncate_label(&label, 20))
+                    };
+                    entry.0.set_message(display);
+                    entry.0.set_position(downloaded_bytes);
                 }
+            }
+            CoreEvent::BatchStarted {
+                batch_id,
+                stage_kind,
+                total_items,
+                total_bytes,
+                concurrency,
+            } => {
+                self.start_batch_panel(batch_id, &stage_kind, total_items, total_bytes, concurrency);
+            }
+            CoreEvent::WorkerSlotUpdated {
+                batch_id,
+                slot,
+                label,
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+                attempt,
+                max_attempts,
+            } => {
+                if !self.animate {
+                    return;
+                }
+                if let Ok(mut guard) = self.active_batch.lock() {
+                    if let Some(panel) = guard.as_mut() {
+                        if panel.batch_id == batch_id && slot < panel.slot_count {
+                            panel.frame_tick = panel.frame_tick.wrapping_add(1);
+                            let line = format_active_slot(
+                                slot,
+                                panel.slot_count,
+                                &label,
+                                downloaded_bytes,
+                                total_bytes,
+                                speed_bps,
+                                attempt,
+                                max_attempts,
+                                panel.frame_tick,
+                                self.color,
+                            );
+                            panel.slot_bars[slot].set_message(line);
+                        }
+                    }
+                }
+            }
+            CoreEvent::WorkerSlotCleared { batch_id, slot } => {
+                if !self.animate {
+                    return;
+                }
+                if let Ok(guard) = self.active_batch.lock() {
+                    if let Some(panel) = guard.as_ref() {
+                        if panel.batch_id == batch_id && slot < panel.slot_count {
+                            panel.slot_bars[slot].set_message(format_idle_slot(
+                                slot,
+                                panel.slot_count,
+                                self.color,
+                            ));
+                        }
+                    }
+                }
+            }
+            CoreEvent::BatchProgress {
+                batch_id,
+                completed_items,
+                total_items,
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+                eta_secs,
+                failed_items,
+                retrying_items,
+            } => {
+                if !self.animate {
+                    return;
+                }
+                if let Ok(mut guard) = self.active_batch.lock() {
+                    if let Some(panel) = guard.as_mut() {
+                        if panel.batch_id != batch_id {
+                            return;
+                        }
+                        if total_bytes != panel.total_bytes {
+                            panel.total_bytes = total_bytes;
+                            if let Some(tot) = total_bytes.filter(|&b| b > 0) {
+                                panel.summary_bar.set_length(tot);
+                            }
+                        }
+                        let pos = match panel.total_bytes {
+                            Some(tot) if tot > 0 => downloaded_bytes.min(tot),
+                            _ => completed_items.min(total_items) as u64,
+                        };
+                        panel.summary_bar.set_position(pos);
+
+                        let msg = format_batch_summary_msg(
+                            completed_items,
+                            total_items,
+                            downloaded_bytes,
+                            total_bytes,
+                            speed_bps,
+                            eta_secs,
+                            retrying_items,
+                            failed_items,
+                            self.color,
+                        );
+                        panel.summary_bar.set_message(msg);
+                    }
+                }
+            }
+            CoreEvent::BatchFinished {
+                stage_kind,
+                downloaded_items,
+                cached_items,
+                failed_items,
+                total_bytes,
+                elapsed_ms,
+                failures,
+                ..
+            } => {
+                self.clear_active_batch();
+                self.print_batch_summary(
+                    &stage_kind,
+                    downloaded_items,
+                    cached_items,
+                    failed_items,
+                    total_bytes,
+                    elapsed_ms,
+                    &failures,
+                );
             }
             CoreEvent::ItemCompleted { code, params } => {
                 if self.silent {
                     return;
                 }
                 let msg = format_completed_label(&code, &params);
-                if self.color {
-                    eprintln!("  \x1b[32m✓\x1b[0m {msg}");
+                let line = if self.color {
+                    format!("  \x1b[32m✓\x1b[0m {msg}")
                 } else {
-                    eprintln!("  [ok] {msg}");
-                }
+                    format!("  [ok] {msg}")
+                };
+                self.println_safe(&line);
             }
             CoreEvent::Notice(notice) => {
                 if self.silent {
                     return;
                 }
                 let msg = render_notice(&notice);
-                match notice.level {
+                let line = match notice.level {
                     NoticeLevel::Warning => {
                         if self.color {
-                            eprintln!("  \x1b[33m!\x1b[0m {msg}");
+                            format!("  \x1b[33m!\x1b[0m {msg}")
                         } else {
-                            eprintln!("  [warn] {msg}");
+                            format!("  [warn] {msg}")
                         }
                     }
                     NoticeLevel::Info => {
                         if self.color {
-                            eprintln!("  \x1b[2m· {msg}\x1b[0m");
+                            format!("  \x1b[2m· {msg}\x1b[0m")
                         } else {
-                            eprintln!("  - {msg}");
+                            format!("  - {msg}")
                         }
                     }
-                }
+                };
+                self.println_safe(&line);
             }
             CoreEvent::DeviceCodePrompt {
                 verification_uri,
@@ -274,6 +565,188 @@ impl EventSink for IndicatifEventSink {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_batch_summary_msg(
+    completed: usize,
+    total: usize,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    speed_bps: u64,
+    eta_secs: Option<u64>,
+    retrying: usize,
+    failed: usize,
+    color: bool,
+) -> String {
+    let zh = is_zh();
+    let bytes_part = match total_bytes {
+        Some(tot) if tot > 0 => format!("{}/{}", format_bytes(downloaded_bytes), format_bytes(tot)),
+        _ => format_bytes(downloaded_bytes),
+    };
+    let speed_part = format!("{}/s", format_bytes(speed_bps));
+    let eta_part = match eta_secs {
+        Some(secs) => format!("ETA {}", format_eta(secs)),
+        None => "ETA --:--".to_string(),
+    };
+
+    let mut out = format!("{completed}/{total} · {bytes_part} · {speed_part} · {eta_part}");
+    if retrying > 0 {
+        let tag = if zh {
+            format!("重试 {retrying}")
+        } else {
+            format!("retry {retrying}")
+        };
+        if color {
+            out.push_str(&format!(" · \x1b[33m{tag}\x1b[0m"));
+        } else {
+            out.push_str(&format!(" · {tag}"));
+        }
+    }
+    if failed > 0 {
+        let tag = if zh {
+            format!("失败 {failed}")
+        } else {
+            format!("fail {failed}")
+        };
+        if color {
+            out.push_str(&format!(" · \x1b[31m{tag}\x1b[0m"));
+        } else {
+            out.push_str(&format!(" · {tag}"));
+        }
+    }
+    out
+}
+
+fn slot_branch(slot: usize, slot_count: usize) -> &'static str {
+    if slot + 1 >= slot_count {
+        "└─"
+    } else {
+        "├─"
+    }
+}
+
+fn format_idle_slot(slot: usize, slot_count: usize, color: bool) -> String {
+    let branch = slot_branch(slot, slot_count);
+    let lbl = if is_zh() { "(等待任务)" } else { "(idle)" };
+    if color {
+        format!("  \x1b[2m{branch} {lbl}\x1b[0m")
+    } else {
+        format!("  {branch} {lbl}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_active_slot(
+    slot: usize,
+    slot_count: usize,
+    label: &str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    speed_bps: u64,
+    attempt: u32,
+    max_attempts: u32,
+    frame_tick: usize,
+    color: bool,
+) -> String {
+    let branch = slot_branch(slot, slot_count);
+    let short_name = truncate_label(label, 26);
+    let speed_str = format!("{}/s", format_bytes(speed_bps));
+    let retry_badge = format_retry_badge(attempt, max_attempts, color);
+
+    let progress_part = match total_bytes {
+        Some(tot) if tot > 0 => {
+            let mini = render_mini_bar(downloaded_bytes, tot, 10, color);
+            format!(
+                "{mini} {}/{} {}",
+                format_bytes(downloaded_bytes),
+                format_bytes(tot),
+                speed_str
+            )
+        }
+        _ => {
+            let spin = SPINNER_FRAMES[frame_tick % SPINNER_FRAMES.len()];
+            format!("{spin} {} {}", format_bytes(downloaded_bytes), speed_str)
+        }
+    };
+
+    let branch_fmt = if color {
+        format!("\x1b[2m{branch}\x1b[0m")
+    } else {
+        branch.to_string()
+    };
+
+    if retry_badge.is_empty() {
+        format!("  {branch_fmt} {short_name:<26} {progress_part}")
+    } else {
+        format!("  {branch_fmt} {short_name:<26} {progress_part} {retry_badge}")
+    }
+}
+
+fn render_mini_bar(done: u64, total: u64, width: usize, color: bool) -> String {
+    let ratio = (done as f64 / total.max(1) as f64).clamp(0.0, 1.0);
+    let filled = (ratio * width as f64).round() as usize;
+    let filled = filled.min(width);
+    let empty = width - filled;
+    if color {
+        format!(
+            "[\x1b[36m{}\x1b[2m{}\x1b[0m]",
+            "█".repeat(filled),
+            "░".repeat(empty)
+        )
+    } else {
+        format!("[{}{}]", "=".repeat(filled), " ".repeat(empty))
+    }
+}
+
+fn format_retry_badge(attempt: u32, max_attempts: u32, color: bool) -> String {
+    if attempt <= 1 {
+        return String::new();
+    }
+    let text = if is_zh() {
+        format!("(重试 {attempt}/{max_attempts})")
+    } else {
+        format!("(retry {attempt}/{max_attempts})")
+    };
+    if color {
+        format!("\x1b[33m{text}\x1b[0m")
+    } else {
+        text
+    }
+}
+
+/// Prints every final download failure in full (label, URL, attempt count, complete error reason)
+/// after the live progress panel has been cleared, ensuring zero truncation or log collision.
+fn print_failure_details(failures: &[DownloadFailureDetail], color: bool) {
+    let zh = is_zh();
+    let header = if zh {
+        format!("下载失败明细（共 {} 项）：", failures.len())
+    } else {
+        format!("Download failure details ({} item(s)):", failures.len())
+    };
+    if color {
+        eprintln!("\n  \x1b[1;31m{header}\x1b[0m");
+    } else {
+        eprintln!("\n  {header}");
+    }
+    for (idx, item) in failures.iter().enumerate() {
+        let num = idx + 1;
+        if color {
+            eprintln!("  \x1b[1;31m[{num}]\x1b[0m \x1b[1m{}\x1b[0m", item.label);
+        } else {
+            eprintln!("  [{num}] {}", item.label);
+        }
+        if zh {
+            eprintln!("      URL    : {}", item.url);
+            eprintln!("      尝试   : {} 次", item.attempts);
+            eprintln!("      原因   : {}", item.error.detail);
+        } else {
+            eprintln!("      URL      : {}", item.url);
+            eprintln!("      Attempts : {}", item.attempts);
+            eprintln!("      Reason   : {}", item.error.detail);
+        }
+    }
+    eprintln!();
+}
+
 fn param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     params.get(key).map(String::as_str).unwrap_or("")
 }
@@ -282,25 +755,51 @@ fn format_batch_title(code: &str) -> &'static str {
     let zh = is_zh();
     match (code, zh) {
         ("download_libraries", true) => "下载依赖库",
-        ("download_libraries", false) => "Downloading libraries",
+        ("download_libraries", false) => "Libraries",
         ("download_assets", true) => "下载游戏资源",
-        ("download_assets", false) => "Downloading assets",
+        ("download_assets", false) => "Assets",
         ("download_java_runtime", true) => "下载 Java 运行时",
-        ("download_java_runtime", false) => "Downloading Java runtime",
+        ("download_java_runtime", false) => "Java runtime",
         ("download_loader_tools", true) => "下载加载器工具",
-        ("download_loader_tools", false) => "Downloading loader tools",
+        ("download_loader_tools", false) => "Loader tools",
         ("download_modpack_files", true) => "下载整合包文件",
-        ("download_modpack_files", false) => "Downloading modpack files",
+        ("download_modpack_files", false) => "Modpack files",
         ("download_mods", true) => "下载 Mod 文件",
-        ("download_mods", false) => "Downloading mods",
+        ("download_mods", false) => "Mods",
         ("update_mods", true) => "更新 Mod 文件",
-        ("update_mods", false) => "Updating mods",
+        ("update_mods", false) => "Mod updates",
         ("download_resourcepacks", true) => "下载材质包",
-        ("download_resourcepacks", false) => "Downloading resource packs",
+        ("download_resourcepacks", false) => "Resource packs",
         ("download_shaders", true) => "下载光影包",
-        ("download_shaders", false) => "Downloading shader packs",
+        ("download_shaders", false) => "Shader packs",
         (_, true) => "下载文件",
-        (_, false) => "Downloading files",
+        (_, false) => "Files",
+    }
+}
+
+fn format_batch_category(stage_kind: &str) -> &'static str {
+    let zh = is_zh();
+    match (stage_kind, zh) {
+        ("download_libraries" | "libraries", true) => "依赖库",
+        ("download_libraries" | "libraries", false) => "Libraries",
+        ("download_assets" | "assets", true) => "游戏资源",
+        ("download_assets" | "assets", false) => "Assets",
+        ("download_java_runtime" | "java_runtime", true) => "Java 运行时",
+        ("download_java_runtime" | "java_runtime", false) => "Java runtime",
+        ("download_loader_tools" | "loader_tools", true) => "加载器工具",
+        ("download_loader_tools" | "loader_tools", false) => "Loader tools",
+        ("download_modpack_files" | "modpack_files", true) => "整合包文件",
+        ("download_modpack_files" | "modpack_files", false) => "Modpack files",
+        ("download_mods" | "mods", true) => "Mod",
+        ("download_mods" | "mods", false) => "Mods",
+        ("update_mods" | "mod_updates", true) => "Mod 更新",
+        ("update_mods" | "mod_updates", false) => "Mod updates",
+        ("download_resourcepacks" | "resourcepacks", true) => "材质包",
+        ("download_resourcepacks" | "resourcepacks", false) => "Resource packs",
+        ("download_shaders" | "shaderpacks", true) => "光影包",
+        ("download_shaders" | "shaderpacks", false) => "Shader packs",
+        (_, true) => "文件下载",
+        (_, false) => "Downloads",
     }
 }
 
@@ -511,57 +1010,6 @@ fn format_completed_label(code: &str, params: &BTreeMap<String, String>) -> Stri
                 format!("处理器完成: 执行 {executed} 个，复用缓存 {skipped} 个 (Java {java})")
             } else {
                 format!("Processors complete: {executed} ran, {skipped} cached (Java {java})")
-            }
-        }
-        "batch_download" => {
-            let cat = match (param(params, "category"), zh) {
-                ("libraries", true) => "依赖库",
-                ("libraries", false) => "Libraries",
-                ("assets", true) => "游戏资源",
-                ("assets", false) => "Assets",
-                ("java_runtime", true) => "Java 运行时",
-                ("java_runtime", false) => "Java runtime",
-                ("loader_tools", true) => "加载器工具",
-                ("loader_tools", false) => "Loader tools",
-                ("modpack_files", true) => "整合包文件",
-                ("modpack_files", false) => "Modpack files",
-                ("mods", true) => "Mod",
-                ("mods", false) => "Mods",
-                ("mod_updates", true) => "Mod 更新",
-                ("mod_updates", false) => "Mod updates",
-                ("resourcepacks", true) => "材质包",
-                ("resourcepacks", false) => "Resource packs",
-                ("shaderpacks", true) => "光影包",
-                ("shaderpacks", false) => "Shader packs",
-                (other, _) => other,
-            };
-            let total: usize = param(params, "total").parse().unwrap_or(0);
-            let dl: usize = param(params, "downloaded").parse().unwrap_or(0);
-            let cached: usize = param(params, "cached").parse().unwrap_or(0);
-            let bytes = param(params, "bytes");
-            let speed = param(params, "speed");
-            if total == 0 {
-                if zh {
-                    format!("{cat}: 无需下载")
-                } else {
-                    format!("{cat}: nothing to download")
-                }
-            } else if dl == 0 {
-                if zh {
-                    format!("{cat}: 已命中缓存 {cached} 个（全部就绪）")
-                } else {
-                    format!("{cat}: {cached} cached (up to date)")
-                }
-            } else if cached == 0 {
-                if zh {
-                    format!("{cat}: 新下载 {dl} 个 ({bytes}, {speed})")
-                } else {
-                    format!("{cat}: {dl} downloaded ({bytes}, {speed})")
-                }
-            } else if zh {
-                format!("{cat}: 新下载 {dl} 个 ({bytes}, {speed})，复用缓存 {cached} 个")
-            } else {
-                format!("{cat}: {dl} downloaded ({bytes}, {speed}), {cached} cached")
             }
         }
         "extracted_natives" => {

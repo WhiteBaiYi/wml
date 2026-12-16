@@ -695,3 +695,69 @@ fn wml_core_red_lines_no_i18n_no_clap_no_openssl_no_libdbus_no_hardcoded_client_
         }
     }
 }
+
+#[test]
+fn download_tuning_config_keys_and_cli_override_flags_work() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("game");
+    let secrets = tmp.path().join("secrets");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&secrets).unwrap();
+
+    // Verify CLI help exposes `--concurrency` and `--timeout` on download/install commands
+    for sub in [
+        &["i", "a", "-h"][..],
+        &["i", "up", "-h"][..],
+        &["i", "m", "a", "-h"][..],
+        &["i", "m", "up", "-h"][..],
+        &["j", "a", "-h"][..],
+    ] {
+        let out = wml_cmd(&secrets)
+            .args(["--lang", "en"])
+            .args(sub)
+            .output()
+            .expect("subcommand help");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("--concurrency"), "missing --concurrency in {:?}:\n{text}", sub);
+        assert!(text.contains("--timeout"), "missing --timeout in {:?}:\n{text}", sub);
+    }
+
+    // Verify download tuning keys persist via `wml c s` while preserving user comments
+    fs::write(
+        dir.join("config.toml"),
+        "# Custom download profile\nschema_version = 1\nmax_concurrent_downloads = 12\n",
+    )
+    .unwrap();
+
+    for (k, v) in [
+        ("max_concurrent_downloads", "16"),
+        ("connect_timeout_secs", "20"),
+        ("read_timeout_secs", "45"),
+        ("download_retries", "4"),
+        ("progress_slots", "6"),
+    ] {
+        let set_out = wml_cmd(&secrets)
+            .args(["--dir"])
+            .arg(&dir)
+            .args(["--json", "c", "s", k, v])
+            .output()
+            .expect("c s");
+        assert!(
+            set_out.status.success(),
+            "c s {k} {v} failed: {}",
+            String::from_utf8_lossy(&set_out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+        assert_eq!(j["data"]["key"], k);
+        assert_eq!(j["data"]["value"], v);
+    }
+
+    let raw = fs::read_to_string(dir.join("config.toml")).unwrap();
+    assert!(raw.contains("# Custom download profile"));
+    assert!(raw.contains("max_concurrent_downloads = 16"));
+    assert!(raw.contains("connect_timeout_secs = 20"));
+    assert!(raw.contains("read_timeout_secs = 45"));
+    assert!(raw.contains("download_retries = 4"));
+    assert!(raw.contains("progress_slots = 6"));
+}

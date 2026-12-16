@@ -123,6 +123,33 @@ pub fn render_notice(notice: &CoreNotice) -> String {
                 format!("Selected {loader} version {ver}")
             }
         }
+        "download_rescue_retry" => {
+            let count = get("count");
+            let conc = get("concurrency");
+            if zh {
+                format!("首轮有 {count} 项下载失败，正在降并发至 {conc} 线程进行补下重试...")
+            } else {
+                format!("{count} item(s) failed in pass 1; retrying at reduced concurrency ({conc})...")
+            }
+        }
+        "run_loader_processor" => {
+            let idx = get("index");
+            let total = get("total");
+            let proc = get("processor");
+            if zh {
+                format!("运行加载器处理器 ({idx}/{total}): {proc}")
+            } else {
+                format!("Running loader processor ({idx}/{total}): {proc}")
+            }
+        }
+        "fetch_java_catalog" => {
+            let comp = get("component");
+            if zh {
+                format!("获取 Mojang 官方 Java 运行时清单 ({comp})")
+            } else {
+                format!("Fetching official Mojang Java runtime catalog ({comp})")
+            }
+        }
         other => other.to_string(),
     }
 }

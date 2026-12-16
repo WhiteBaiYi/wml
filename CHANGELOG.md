@@ -11,6 +11,7 @@
 - 新增 `wml tools banner (t b)` ASCII 艺术字与 `wml tools doctor (t doc)` 环境健康诊断。
 - 升级 `wml-core` 为统一结构化协议（`CoreResponse` / `CoreEvent` / `CoreError`），`--json` 直接输出标准协议，人类模式提供双语多彩排版。
 - 新增实例加载器安全升级（支持失败回滚）、系统/自定义 LWJGL 与 OpenAL 原生库支持、Quick Play 快速游玩与一屏精简帮助。
+- 升级下载引擎与终端进度体验：支持配置并发数、连接/流式读取空闲超时、重试次数与多行进度槽位（及 `--concurrency` / `--timeout` 临时覆盖），新增失败项低并发补下轮次、滑动窗口字节级 ETA 与固定槽位多行原地刷新进度面板。
 - 修复了一些问题。
 
 ## [0.4.0] - 2026-12-07

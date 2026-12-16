@@ -32,6 +32,10 @@
   - 官方 Release 编译期通过 `WML_MSA_CLIENT_ID` 注入已获批的 Microsoft OAuth2 Client ID，开箱可用 `wml a li` 登录；从源码自编译或 Fork 需自行申请 Client ID，按 **环境变量 `WML_MSA_CLIENT_ID` ＞ `config.toml` `msa_client_id` ＞ 编译期注入** 解析。
   - 账号令牌优先存入系统凭据库，无钥匙串时自动降级为 ChaCha20-Poly1305 AEAD 加密文件存储（独立隔离于 OS 用户私有 `secrets` 目录，绝不明文落盘）。
   - 新增 `wml tools banner (t b)` ASCII 徽标与 `wml tools doctor (t doc)` 一键环境健康诊断。
+- **高可靠流式下载引擎与多行原地刷新进度面板**：
+  - 元数据请求与大文件流式下载分离超时策略（大文件仅启用连接超时 `connect_timeout_secs` 与流式空闲读取超时 `read_timeout_secs`，不再因总时长误杀慢速大文件），内置指数退避重试、`Range` 断点续传与失败项末尾低并发补下轮次。
+  - 终端交互模式下采用 `MultiProgress` 固定槽位多行原地刷新面板（顶部总进度 + 滑动窗口速率 + 字节级 ETA，下方 `progress_slots` 行活跃文件原地顶替），进度期间隔离 `stderr` 警告日志防粘连，批次结束后清爽收起并完整保留全部失败明细。
+  - 支持在 `config.toml` 配置 `max_concurrent_downloads`、`connect_timeout_secs`、`read_timeout_secs`、`download_retries`、`progress_slots`，或在安装/更新命令通过 `--concurrency <N>`、`--timeout <SECS>` 临时覆盖。
 - **纯 Rust 零系统依赖 & 官方下载源**：零 OpenSSL / C `libdbus` 依赖，原子写入，`toml_edit` 保注释回写，默认 `java.auto_download = false` 本机 Java 优先。
 
 ---
@@ -68,7 +72,7 @@ wml a in
 wml i q                                           # 查询官方正式版
 wml i q -l fabric --mc 1.21.4                     # 查询 Fabric 加载器版本
 wml i a latest -l fabric -n main --select         # 安装最新 Fabric 实例并设为默认
-wml i a pack.mrpack --select                      # 直接导入本地 .mrpack / .zip 整合包
+wml i a pack.mrpack --select --concurrency 8 --timeout 45  # 导入整合包并临时调整并发/超时
 
 # 4. 启动游戏（支持直接启动、ID、名称、别名、default、latest）
 wml                                               # 一键启动默认实例

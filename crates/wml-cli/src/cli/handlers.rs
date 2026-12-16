@@ -14,7 +14,7 @@ use wml_core::cfg::{
     JavaPreference, LaunchCliOverrides, LaunchConfig, LauncherState, NativeLibsPatch,
     QuickPlayPatch, ResolvedConfig, StoragePaths,
 };
-use wml_core::download::{Downloader, MirrorConfig};
+use wml_core::download::{DownloadConfig, Downloader, MirrorConfig};
 use wml_core::error::{Result, WmlError};
 use wml_core::inst::{
     add_content_packs, add_mods, add_server, backup_world, build_launch_plan, check_loader_upgrade,
@@ -40,9 +40,9 @@ use wml_core::protocol::CoreResponse;
 use wml_core::tools::{build_banner, run_doctor};
 
 use crate::cli::args::{
-    AuthCommands, CfgCommands, Cli, Commands, InstAliasCommands, InstCommands, JavaCommands,
-    LaunchArgs, LogCommands, ModCommands, PackCommands, ServerCommands, ToolsCommands,
-    WorldCommands,
+    AuthCommands, CfgCommands, Cli, Commands, DownloadArgs, InstAliasCommands, InstCommands,
+    JavaCommands, LaunchArgs, LogCommands, ModCommands, PackCommands, ServerCommands,
+    ToolsCommands, WorldCommands,
 };
 use crate::cli::init_wizard::{prompt_line, prompt_yes_no, run_init_wizard};
 use crate::i18n::{current_language, is_zh, tr};
@@ -73,6 +73,7 @@ pub struct AppContext {
     pub json: bool,
     pub quiet: bool,
     pub no_color: bool,
+    pub verbose: u8,
 }
 
 impl AppContext {
@@ -81,7 +82,16 @@ impl AppContext {
     }
 
     pub fn downloader(&self) -> Result<Downloader> {
-        Downloader::new(self.resolved.max_concurrent_downloads)
+        self.downloader_with(DownloadArgs::default())
+    }
+
+    pub fn downloader_with(&self, ovr: DownloadArgs) -> Result<Downloader> {
+        Downloader::with_config(DownloadConfig {
+            concurrency: ovr.concurrency.unwrap_or(self.resolved.max_concurrent_downloads),
+            connect_timeout_secs: self.resolved.connect_timeout_secs,
+            read_timeout_secs: ovr.timeout.unwrap_or(self.resolved.read_timeout_secs),
+            max_retries: self.resolved.download_retries as usize,
+        })
     }
 
     pub fn sink(&self, total_steps: usize) -> IndicatifEventSink {
@@ -89,6 +99,8 @@ impl AppContext {
             total_steps,
             self.quiet || self.json,
             self.no_color || self.env.no_color,
+            self.resolved.progress_slots,
+            self.verbose,
         )
     }
 
@@ -169,6 +181,7 @@ async fn handle_inst(action: InstCommands, ctx: &mut AppContext) -> Result<()> {
             select,
             force,
             into,
+            download,
         } => {
             handle_inst_add(
                 source,
@@ -181,6 +194,7 @@ async fn handle_inst(action: InstCommands, ctx: &mut AppContext) -> Result<()> {
                 select,
                 force,
                 into,
+                download,
                 ctx,
             )
             .await
@@ -231,7 +245,8 @@ async fn handle_inst(action: InstCommands, ctx: &mut AppContext) -> Result<()> {
             loader_version,
             check,
             yes,
-        } => handle_inst_update(target, loader_version, check, yes, ctx).await,
+            download,
+        } => handle_inst_update(target, loader_version, check, yes, download, ctx).await,
         InstCommands::Remove { target, yes } => handle_inst_remove(&target, yes, ctx),
         InstCommands::Search {
             snapshots,
@@ -539,9 +554,10 @@ async fn handle_inst_add(
     select: bool,
     force: bool,
     into: Option<String>,
+    download: DownloadArgs,
     ctx: &mut AppContext,
 ) -> Result<()> {
-    let downloader = ctx.downloader()?;
+    let downloader = ctx.downloader_with(download)?;
     let mirror = ctx.mirror();
     let src_path = Path::new(&source);
     let is_modpack = src_path.is_file()
@@ -843,10 +859,11 @@ async fn handle_inst_update(
     loader_version: Option<String>,
     check: bool,
     yes: bool,
+    download: DownloadArgs,
     ctx: &mut AppContext,
 ) -> Result<()> {
     let inst = ctx.resolve_target_instance(target.as_deref())?;
-    let downloader = ctx.downloader()?;
+    let downloader = ctx.downloader_with(download)?;
     let mirror = ctx.mirror();
     let info = check_loader_upgrade(&inst, loader_version.as_deref(), &downloader, &mirror).await?;
 
@@ -1242,12 +1259,13 @@ async fn handle_inst_mod(action: ModCommands, ctx: &AppContext) -> Result<()> {
             mods,
             target,
             no_deps,
+            download,
         } => {
             let inst = ctx.resolve_target_instance(target.as_deref())?;
             let game_dir = inst.game_dir(&ctx.paths, ctx.config.isolate_versions);
             let mods_dir = game_dir.join("mods");
             let meta_path = inst.instance_dir(&ctx.paths).join("mods-meta.json");
-            let downloader = ctx.downloader()?;
+            let downloader = ctx.downloader_with(download)?;
             let sink = ctx.sink(2);
             let outcome = add_mods(
                 &mods,
@@ -1274,12 +1292,13 @@ async fn handle_inst_mod(action: ModCommands, ctx: &AppContext) -> Result<()> {
             name,
             target,
             check,
+            download,
         } => {
             let inst = ctx.resolve_target_instance(target.as_deref())?;
             let game_dir = inst.game_dir(&ctx.paths, ctx.config.isolate_versions);
             let mods_dir = game_dir.join("mods");
             let meta_path = inst.instance_dir(&ctx.paths).join("mods-meta.json");
-            let downloader = ctx.downloader()?;
+            let downloader = ctx.downloader_with(download)?;
             let sink = ctx.sink(2);
             let _ = identify_untracked_mods(&mods_dir, &meta_path, &downloader).await;
             let statuses = update_mods(
@@ -1603,10 +1622,14 @@ async fn handle_inst_pack(
             )
             .await
         }
-        PackCommands::Add { packs, target } => {
+        PackCommands::Add {
+            packs,
+            target,
+            download,
+        } => {
             let inst = ctx.resolve_target_instance(target.as_deref())?;
             let game_dir = inst.game_dir(&ctx.paths, ctx.config.isolate_versions);
-            let downloader = ctx.downloader()?;
+            let downloader = ctx.downloader_with(download)?;
             let sink = ctx.sink(2);
             let outcome = add_content_packs(
                 kind,
@@ -1983,8 +2006,8 @@ async fn handle_java(action: JavaCommands, ctx: &mut AppContext) -> Result<()> {
             ctx.emit(&resp);
             Ok(())
         }
-        JavaCommands::Add { spec } => {
-            let downloader = ctx.downloader()?;
+        JavaCommands::Add { spec, download } => {
+            let downloader = ctx.downloader_with(download)?;
             let sink = ctx.sink(3);
             let (record, _) =
                 install_official_java_runtime(&spec, &ctx.paths, &downloader, &sink).await?;
