@@ -578,6 +578,7 @@ async fn handle_inst_add(
                 select_after: select,
                 force,
                 java_override: java.as_deref(),
+                curseforge_api_key: ctx.env.curseforge_api_key.as_deref(),
                 comment_locale: ctx.comment_locale(),
             },
             &ctx.paths,

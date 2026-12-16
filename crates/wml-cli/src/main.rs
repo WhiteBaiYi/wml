@@ -41,6 +41,9 @@ fn capture_env_overrides() -> EnvOverrides {
         msa_client_id: env::var("WML_MSA_CLIENT_ID")
             .ok()
             .filter(|v| !v.trim().is_empty()),
+        curseforge_api_key: env::var("WML_CURSEFORGE_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
         java: env::var("WML_JAVA")
             .ok()
             .filter(|v| !v.trim().is_empty()),

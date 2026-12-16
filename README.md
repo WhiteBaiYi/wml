@@ -28,8 +28,8 @@
     - `world (w)`：读取 `level.dat` NBT 详情、压缩导出 `.zip` 备份、安全删除。
     - `server (sv)`：纯 Rust 读写 `servers.dat` NBT（支持 `--textures prompt|enabled|disabled`）。
     - `resourcepack (rp)` / `shader (sh)`：本地 `.zip`/目录与 Modrinth 搜索、批量安装、启停、删除。
-- **开箱即用的正版认证、凭据隔离与环境诊断**：
-  - 官方 Release 编译期通过 `WML_MSA_CLIENT_ID` 注入已获批的 Microsoft OAuth2 Client ID，开箱可用 `wml a li` 登录；从源码自编译或 Fork 需自行申请 Client ID，按 **环境变量 `WML_MSA_CLIENT_ID` ＞ `config.toml` `msa_client_id` ＞ 编译期注入** 解析。
+- **开箱即用的正版认证、CurseForge 整合包自动下载与环境诊断**：
+  - 官方 Release 编译期通过 `WML_MSA_CLIENT_ID` 与 `WML_CURSEFORGE_API_KEY` 注入凭据，开箱支持 `wml a li` 正版登录与 CurseForge `.zip` 整合包全自动批量下载；从源码自编译或 Fork 可按 **环境变量 ＞ `config.toml` ＞ 编译期注入** 自行传入。
   - 账号令牌优先存入系统凭据库，无钥匙串时自动降级为 ChaCha20-Poly1305 AEAD 加密文件存储（独立隔离于 OS 用户私有 `secrets` 目录，绝不明文落盘）。
   - 新增 `wml tools banner (t b)` ASCII 徽标与 `wml tools doctor (t doc)` 一键环境健康诊断。
 - **高可靠流式下载引擎与多行原地刷新进度面板**：
@@ -46,10 +46,10 @@
 从 Releases 下载对应平台的 `.zip` 压缩包（内含可执行文件与 `LICENSE`），解压后放入 `PATH` 或当前目录即可使用。
 
 ### 方式二：从源码编译
-需要 Rust 工具链（Edition 2021）。官方 Release 已在编译期内置获批 Client ID；从源码自编译或 Fork 请自行申请并通过 `WML_MSA_CLIENT_ID` 传入（或在 `.cargo/config.toml` 配置，已被 `.gitignore` 忽略）：
+需要 Rust 工具链（Edition 2021）。官方 Release 已在编译期内置 `WML_MSA_CLIENT_ID` 与 `WML_CURSEFORGE_API_KEY`；从源码自编译或 Fork 请自行申请并通过环境变量传入（或在 `.cargo/config.toml` 配置，已被 `.gitignore` 忽略）：
 
 ```bash
-WML_MSA_CLIENT_ID="你的-client-id" cargo build --release --package wml-cli --bin wml
+WML_MSA_CLIENT_ID="你的-client-id" WML_CURSEFORGE_API_KEY="你的-cf-api-key" cargo build --release --package wml-cli --bin wml
 ```
 
 编译产物位于 `target/release/wml`（Windows 为 `target\release\wml.exe`）。

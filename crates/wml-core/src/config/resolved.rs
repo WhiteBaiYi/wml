@@ -50,6 +50,7 @@ pub struct EnvOverrides {
     pub lang: Option<LanguageSetting>,
     pub dir: Option<PathBuf>,
     pub msa_client_id: Option<String>,
+    pub curseforge_api_key: Option<String>,
     pub java: Option<String>,
     pub max_memory_mb: Option<u32>,
     pub no_color: bool,
@@ -111,6 +112,7 @@ pub struct ResolvedConfig {
     pub window_height: Option<u32>,
     pub fullscreen: bool,
     pub msa_client_id: Option<String>,
+    pub curseforge_api_key: Option<String>,
     pub java_preference: JavaPreference,
     pub java_auto_download: bool,
     pub prefer_keyring: bool,
@@ -126,6 +128,16 @@ impl ResolvedConfig {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| global.msa_client_id.clone().filter(|s| !s.trim().is_empty()));
+        let curseforge_api_key = env
+            .curseforge_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                global
+                    .curseforge_api_key
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+            });
 
         let env_java = env
             .java
@@ -160,6 +172,7 @@ impl ResolvedConfig {
             window_height: global.window_height,
             fullscreen: global.fullscreen,
             msa_client_id,
+            curseforge_api_key,
             java_preference,
             java_auto_download: global.java.auto_download,
             prefer_keyring,

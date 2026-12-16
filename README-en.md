@@ -25,8 +25,8 @@ A fast, lightweight, cross-platform command-line launcher for Java Edition writt
     - `world (w)`: `level.dat` NBT inspection, `.zip` backup export, safe deletion.
     - `server (sv)`: pure-Rust `servers.dat` NBT management (`--textures prompt|enabled|disabled`).
     - `resourcepack (rp)` & `shader (sh)`: local `.zip`/folder & Modrinth search, batch add, enable/disable, remove.
-- **Out-of-the-Box Auth, Isolated Encrypted Credentials & Diagnostics**:
-  - Official Releases embed the approved Microsoft OAuth2 Client ID at build time via `WML_MSA_CLIENT_ID`; for source builds or forks, provide your own Client ID (`WML_MSA_CLIENT_ID` env > `config.toml` `msa_client_id` > compile-time env).
+- **Out-of-the-Box Auth, CurseForge Modpack Downloads & Diagnostics**:
+  - Official Releases embed `WML_MSA_CLIENT_ID` and `WML_CURSEFORGE_API_KEY` at build time for instant Microsoft login (`wml a li`) and automated CurseForge `.zip` modpack downloads; for source builds or forks, provide your own keys (`env` > `config.toml` > compile-time env).
   - Tokens live in the OS keyring with pure-Rust ChaCha20-Poly1305 AEAD encrypted vault fallback inside an isolated OS user-private `secrets` directory — never plaintext and never inside game folders.
   - Built-in `wml tools banner (t b)` ASCII banner and `wml tools doctor (t doc)` environment diagnostics.
 - **Reliable Streaming Download Engine & Fixed-Slot Multi-Line Progress Panel**:
@@ -43,10 +43,10 @@ A fast, lightweight, cross-platform command-line launcher for Java Edition writt
 Download the `.zip` archive for your platform from Releases (containing the binary + `LICENSE`), extract it, and place the binary on your `PATH` or in your working directory.
 
 ### Option 2: Build from Source
-Requires Rust (Edition 2021). Official Releases inject the approved Client ID at build time; for source builds or forks, pass your own via `WML_MSA_CLIENT_ID` (or `.cargo/config.toml`, which is git-ignored):
+Requires Rust (Edition 2021). Official Releases inject `WML_MSA_CLIENT_ID` and `WML_CURSEFORGE_API_KEY` at build time; for source builds or forks, pass your own via environment variables (or `.cargo/config.toml`, which is git-ignored):
 
 ```bash
-WML_MSA_CLIENT_ID="your-client-id" cargo build --release --package wml-cli --bin wml
+WML_MSA_CLIENT_ID="your-client-id" WML_CURSEFORGE_API_KEY="your-cf-api-key" cargo build --release --package wml-cli --bin wml
 ```
 
 The binary is built at `target/release/wml` (`target\release\wml.exe` on Windows).

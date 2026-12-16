@@ -99,11 +99,24 @@ pub fn render_notice(notice: &CoreNotice) -> String {
             let mods_dir = get("mods_dir");
             if zh {
                 format!(
-                    "{count} 个 CurseForge Mod 需要手动下载并放入 '{mods_dir}'（基础游戏、加载器与配置已安装）。"
+                    "未检测到 CurseForge API Key，已跳过 {count} 个 CurseForge Mod（基础游戏、加载器与覆盖文件已安装）。请使用官方 Release，或设置 WML_CURSEFORGE_API_KEY / `wml c s curseforge_api_key <KEY>` 后重跑 `--force`，或手动放入 '{mods_dir}'。"
                 )
             } else {
                 format!(
-                    "{count} CurseForge mod(s) must be placed manually into '{mods_dir}' (base game, loader & overrides installed)."
+                    "CurseForge API key not configured; skipped {count} mod(s) (base game, loader & overrides installed). Use an official Release, set WML_CURSEFORGE_API_KEY / `wml c s curseforge_api_key <KEY>` and re-run with `--force`, or place JARs in '{mods_dir}'."
+                )
+            }
+        }
+        "curseforge_restricted_mods" => {
+            let count = get("count");
+            let mods_dir = get("mods_dir");
+            if zh {
+                format!(
+                    "有 {count} 个 Mod 作者禁用了第三方启动器分发权限，请点击下方官方链接手动下载并放入 '{mods_dir}'（其余 Mod 已自动下载完成）："
+                )
+            } else {
+                format!(
+                    "{count} mod(s) disabled third-party distribution; download them manually from the official links below into '{mods_dir}' (all other mods downloaded automatically):"
                 )
             }
         }
@@ -605,6 +618,9 @@ impl HumanRender for CfgListData {
             let val = self.config.get_key(key).unwrap_or_default();
             let shown = if val.is_empty() {
                 theme.dim("(unset)")
+            } else if key == "curseforge_api_key" {
+                let tail: String = val.chars().rev().take(4).collect::<String>().chars().rev().collect();
+                theme.cyan(&format!("***{tail}"))
             } else {
                 theme.cyan(&val)
             };

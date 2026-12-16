@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod curseforge;
 pub mod export;
 
 use std::collections::HashMap;
@@ -15,7 +16,14 @@ use crate::events::{params_from, EventSink, EventSinkExt, StageTracker};
 use crate::loader::{install_instance_with_stages, install_step_count, InstallRequest};
 use crate::minecraft::{Instance, InstanceRegistry, LoaderKind};
 use crate::modpack::archive::{copy_dir_recursive, extract_archive, safe_extract_path, ArchiveFormat};
+use crate::modpack::curseforge::{
+    resolve_curseforge_api_key, resolve_curseforge_modpack_files, CurseForgeFileRef,
+};
 
+pub use curseforge::{
+    resolve_curseforge_api_key as get_curseforge_api_key, ManualCurseForgeMod,
+    ResolvedCurseForgeFiles,
+};
 pub use export::{export_mrpack, MrpackExportOptions, MrpackExportReport};
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,10 +110,8 @@ struct CurseForgeModLoader {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CurseForgeFile {
-    #[allow(dead_code)]
     #[serde(rename = "projectID")]
     project_id: u64,
-    #[allow(dead_code)]
     #[serde(rename = "fileID")]
     file_id: u64,
     #[serde(default = "default_true")]
@@ -136,6 +142,7 @@ pub struct ModpackInstallOptions<'a> {
     pub select_after: bool,
     pub force: bool,
     pub java_override: Option<&'a str>,
+    pub curseforge_api_key: Option<&'a str>,
     pub comment_locale: CommentLocale,
 }
 
@@ -192,7 +199,10 @@ async fn install_modpack_staged(
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
 ) -> Result<(Instance, Vec<String>)> {
-    let planned_total = peek_modpack_stage_count(opts.archive_path).unwrap_or(2);
+    let has_cf_api_key =
+        resolve_curseforge_api_key(config.curseforge_api_key.as_deref(), opts.curseforge_api_key)
+            .is_some();
+    let planned_total = peek_modpack_stage_count(opts.archive_path, has_cf_api_key).unwrap_or(2);
     let stages = StageTracker::new(planned_total);
 
     stages.next(sink, "extract_modpack");
@@ -416,7 +426,21 @@ async fn install_curseforge(
         .map_err(|e| WmlError::json("parsing CurseForge manifest.json", e))?;
 
     let (loader, loader_ver) = resolve_curseforge_loader(&manifest.minecraft.mod_loaders);
-    stages.ensure_total(1 + install_step_count(loader) + 1);
+    let required_refs: Vec<CurseForgeFileRef> = manifest
+        .files
+        .iter()
+        .filter(|f| f.required)
+        .map(|f| CurseForgeFileRef {
+            project_id: f.project_id,
+            file_id: f.file_id,
+        })
+        .collect();
+    let cf_api_key =
+        resolve_curseforge_api_key(config.curseforge_api_key.as_deref(), opts.curseforge_api_key);
+    let will_download_cf = cf_api_key.is_some() && !required_refs.is_empty();
+    let extra_steps = if will_download_cf { 2 } else { 1 };
+    stages.ensure_total(1 + install_step_count(loader) + extra_steps);
+
     let target_name = opts
         .instance_name
         .map(str::to_string)
@@ -447,37 +471,67 @@ async fn install_curseforge(
     .await?;
 
     let game_dir = instance.instance_dir(paths);
+    let mut warnings = Vec::new();
+
+    if let Some(api_key) = cf_api_key.filter(|_| !required_refs.is_empty()) {
+        stages.next_with(
+            sink,
+            "download_modpack_files",
+            params_from([("count", required_refs.len().to_string())]),
+        );
+        info!(
+            count = required_refs.len(),
+            pack = %manifest.name,
+            "resolving CurseForge modpack files via CurseForge Core API v1"
+        );
+        let resolved =
+            resolve_curseforge_modpack_files(&required_refs, &game_dir, &api_key, downloader)
+                .await?;
+        if !resolved.tasks.is_empty() {
+            let _stats = downloader
+                .download_many("download_modpack_files", resolved.tasks, sink)
+                .await?;
+        }
+        if !resolved.manual_downloads.is_empty() {
+            warn!(
+                count = resolved.manual_downloads.len(),
+                "some CurseForge mods prohibit third-party distribution and must be downloaded manually"
+            );
+            sink.notice_warn(
+                "curseforge_restricted_mods",
+                params_from([
+                    ("count", resolved.manual_downloads.len().to_string()),
+                    ("mods_dir", game_dir.join("mods").display().to_string()),
+                ]),
+            );
+            for item in &resolved.manual_downloads {
+                let fname = item.file_name.as_deref().unwrap_or("(see page)");
+                warnings.push(format!(
+                    "[{}] {} ({}) -> {}",
+                    item.target_dir, item.name, fname, item.download_page_url
+                ));
+            }
+        }
+    } else if !required_refs.is_empty() {
+        warn!(
+            count = required_refs.len(),
+            "CurseForge API key is required for automated mod file resolution"
+        );
+        sink.notice_warn(
+            "curseforge_manual_mods",
+            params_from([
+                ("count", required_refs.len().to_string()),
+                ("mods_dir", game_dir.join("mods").display().to_string()),
+            ]),
+        );
+    }
+
     stages.next(sink, "apply_overrides");
     let copied = copy_dir_recursive(&root.join(&manifest.overrides), &game_dir)?;
     sink.completed(
         "overrides_applied",
         params_from([("count", copied.to_string())]),
     );
-
-    let mut warnings = Vec::new();
-    let required_files: Vec<&CurseForgeFile> =
-        manifest.files.iter().filter(|f| f.required).collect();
-    if !required_files.is_empty() {
-        warn!(
-            count = required_files.len(),
-            "CurseForge API key is required for automated mod file resolution"
-        );
-        let msg = format!(
-            "Base Minecraft {} + {} and overrides were installed. {} CurseForge mod entries require a CurseForge API key to auto-download; place their JARs into '{}'.",
-            manifest.minecraft.version,
-            loader,
-            required_files.len(),
-            game_dir.join("mods").display()
-        );
-        sink.notice_warn(
-            "curseforge_manual_mods",
-            params_from([
-                ("count", required_files.len().to_string()),
-                ("mods_dir", game_dir.join("mods").display().to_string()),
-            ]),
-        );
-        warnings.push(msg);
-    }
 
     Ok((instance, warnings))
 }
@@ -728,7 +782,7 @@ fn unwrap_single_root_dir(dir: &Path) -> PathBuf {
 
 /// Peeks inside a `.mrpack` or `.zip` archive in memory to compute the exact top-level stage count
 /// before step 1 is emitted, ensuring `[1/N] .. [N/N]` is accurate and strictly monotonic from the start.
-fn peek_modpack_stage_count(archive_path: &Path) -> Option<usize> {
+fn peek_modpack_stage_count(archive_path: &Path, has_cf_api_key: bool) -> Option<usize> {
     use std::io::Read as _;
     let file = fs::File::open(archive_path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
@@ -753,7 +807,9 @@ fn peek_modpack_stage_count(archive_path: &Path) -> Option<usize> {
             entry.read_to_string(&mut raw).ok()?;
             let m: CurseForgeManifest = serde_json::from_str(&raw).ok()?;
             let (loader, _) = resolve_curseforge_loader(&m.minecraft.mod_loaders);
-            return Some(1 + install_step_count(loader) + 1);
+            let has_required = m.files.iter().any(|f| f.required);
+            let extra = if has_cf_api_key && has_required { 2 } else { 1 };
+            return Some(1 + install_step_count(loader) + extra);
         }
         if file_name == "mmc-pack.json" {
             let mut raw = String::new();

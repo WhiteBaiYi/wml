@@ -521,9 +521,25 @@ impl Downloader {
         url: &str,
         body: &B,
     ) -> Result<T> {
+        self.post_json_with_headers(url, body, &[]).await
+    }
+
+    pub async fn post_json_with_headers<
+        B: serde::Serialize + ?Sized,
+        T: serde::de::DeserializeOwned,
+    >(
+        &self,
+        url: &str,
+        body: &B,
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
         let mut last_err = None;
         for attempt in 1..=self.config.max_retries {
-            match self.metadata_client.post(url).json(body).send().await {
+            let mut req = self.metadata_client.post(url).json(body);
+            for &(name, val) in headers {
+                req = req.header(name, val);
+            }
+            match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     if !status.is_success() {
@@ -540,6 +556,62 @@ impl Downloader {
                             Ok(text) => {
                                 return serde_json::from_str(&text)
                                     .map_err(|e| WmlError::json(format!("POST {url}"), e));
+                            }
+                            Err(e) => {
+                                last_err = Some(WmlError::Network {
+                                    url: url.to_string(),
+                                    message: e.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(WmlError::Network {
+                        url: url.to_string(),
+                        message: e.to_string(),
+                    });
+                }
+            }
+            if attempt < self.config.max_retries {
+                let backoff = self.backoff_duration(attempt);
+                tokio::time::sleep(backoff).await;
+            }
+        }
+        Err(last_err.unwrap_or_else(|| WmlError::Network {
+            url: url.to_string(),
+            message: "request failed".into(),
+        }))
+    }
+
+    pub async fn get_json_with_headers<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
+        let mut last_err = None;
+        for attempt in 1..=self.config.max_retries {
+            let mut req = self.metadata_client.get(url);
+            for &(name, val) in headers {
+                req = req.header(name, val);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let err = WmlError::HttpStatus {
+                            url: url.to_string(),
+                            status: status.as_u16(),
+                        };
+                        if !is_retryable_status(status) {
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                    } else {
+                        match resp.text().await {
+                            Ok(text) => {
+                                return serde_json::from_str(&text)
+                                    .map_err(|e| WmlError::json(format!("GET {url}"), e));
                             }
                             Err(e) => {
                                 last_err = Some(WmlError::Network {

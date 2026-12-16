@@ -176,6 +176,9 @@ pub struct Config {
     /// Optional custom Azure Application (Client) ID override (official builds embed one automatically).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_client_id: Option<String>,
+    /// Optional custom CurseForge Core API v1 key override (official builds embed one automatically).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curseforge_api_key: Option<String>,
     /// Default Java configuration template for all instances.
     #[serde(default)]
     pub java: JavaConfig,
@@ -208,6 +211,7 @@ impl Default for Config {
             window_height: None,
             fullscreen: false,
             msa_client_id: None,
+            curseforge_api_key: None,
             java: JavaConfig::default(),
             native_libs: NativeLibsConfig::default(),
             java_path: None,
@@ -300,6 +304,13 @@ impl Config {
                 CommentLocale::En => "# msa_client_id = \"\"  # Built into official releases; override only if needed".into(),
             },
         };
+        let cf_key_line = match &cfg.curseforge_api_key {
+            Some(k) if !k.trim().is_empty() => format!("curseforge_api_key = {}", toml_quote(k)),
+            _ => match lang {
+                CommentLocale::Zh => "# curseforge_api_key = \"\"  # 官方发行版已内置 CurseForge API Key，通常无需填写".into(),
+                CommentLocale::En => "# curseforge_api_key = \"\"  # Built into official releases; override only if needed".into(),
+            },
+        };
         let extra_args_toml = {
             let quoted: Vec<String> = cfg.extra_jvm_args.iter().map(|a| toml_quote(a)).collect();
             format!("[{}]", quoted.join(", "))
@@ -351,6 +362,9 @@ fullscreen = {fullscreen}
 
 # Microsoft OAuth2 Client ID 覆盖项
 {client_id_line}
+
+# CurseForge Core API v1 Key 覆盖项（用于 CurseForge 整合包自动下载）
+{cf_key_line}
 
 # 默认 Java 配置模板（新建实例时会自动复制为实例级 instance.toml 模板）
 [java]
@@ -423,6 +437,9 @@ fullscreen = {fullscreen}
 
 # Optional Microsoft OAuth2 Client ID override
 {client_id_line}
+
+# Optional CurseForge Core API v1 key override (for CurseForge modpack downloads)
+{cf_key_line}
 
 # Default Java template (automatically copied into each newly created instance's instance.toml)
 [java]
@@ -519,6 +536,7 @@ auto_download = {java_auto_dl}
                 .unwrap_or_default()),
             "fullscreen" => Ok(self.fullscreen.to_string()),
             "msa_client_id" => Ok(self.msa_client_id.clone().unwrap_or_default()),
+            "curseforge_api_key" => Ok(self.curseforge_api_key.clone().unwrap_or_default()),
             "native_libs.lwjgl" => Ok(self.native_libs.lwjgl.to_string()),
             "native_libs.lwjgl_path" => Ok(self
                 .native_libs
@@ -680,6 +698,14 @@ auto_download = {java_auto_dl}
                     Some(trimmed.to_string())
                 };
             }
+            "curseforge_api_key" => {
+                self.curseforge_api_key =
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+            }
             "native_libs.lwjgl" => {
                 self.native_libs.lwjgl = <NativeLibMode as FromStr>::from_str(trimmed)?;
             }
@@ -733,6 +759,7 @@ auto_download = {java_auto_dl}
             "window_height",
             "fullscreen",
             "msa_client_id",
+            "curseforge_api_key",
             "native_libs.lwjgl",
             "native_libs.lwjgl_path",
             "native_libs.openal",
@@ -816,6 +843,12 @@ fn apply_key_to_toml_doc(doc: &mut DocumentMut, key: &str, cfg: &Config) {
             Some(id) => doc["msa_client_id"] = toml_edit::value(id.clone()),
             None => {
                 doc.remove("msa_client_id");
+            }
+        },
+        "curseforge_api_key" => match &cfg.curseforge_api_key {
+            Some(k) => doc["curseforge_api_key"] = toml_edit::value(k.clone()),
+            None => {
+                doc.remove("curseforge_api_key");
             }
         },
         "native_libs.lwjgl" => {
