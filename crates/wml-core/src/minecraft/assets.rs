@@ -64,6 +64,7 @@ pub async fn ensure_assets(
             dest: index_path.clone(),
             checksum: Some(Checksum::Sha1(asset_index.sha1.clone())),
             label: format!("asset-index:{}", asset_index.id),
+            expected_size: (asset_index.size > 0).then_some(asset_index.size),
         })
         .await?;
 
@@ -96,12 +97,12 @@ pub async fn ensure_assets(
             dest,
             checksum: Some(Checksum::Sha1(obj.hash.clone())),
             label: logical_name.clone(),
+            expected_size: (obj.size > 0).then_some(obj.size),
         });
     }
 
     info!(count = tasks.len(), index = %asset_index.id, "ensuring Minecraft assets");
-    let stats = downloader.download_many("download_assets", tasks, sink).await?;
-    sink.completed("batch_download", stats.to_params("assets"));
+    let _stats = downloader.download_many("download_assets", tasks, sink).await?;
 
     if doc.r#virtual || asset_index.id == "legacy" {
         let virtual_root = paths.asset_virtual_dir().join(&asset_index.id);

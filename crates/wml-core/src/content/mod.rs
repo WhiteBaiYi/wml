@@ -15,7 +15,7 @@ use zip::ZipWriter;
 use crate::config::atomic_write_bytes;
 use crate::download::{Checksum, DownloadTask, Downloader};
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, EventSinkExt};
+use crate::events::EventSink;
 use crate::mods::{
     compute_file_sha512, list_installed_mods, ModMetaEntry, ModSearchPage, ModSearchResult,
     ModSource, ModsMetadata, ModrinthVersion, MODRINTH_API_BASE,
@@ -439,19 +439,19 @@ pub async fn add_content_packs(
     if !remote_planned.is_empty() {
         let tasks: Vec<DownloadTask> = remote_planned
             .iter()
-            .map(|(_, _, fname, url, sha512, _, _)| DownloadTask {
+            .map(|(_, _, fname, url, sha512, _, size_opt)| DownloadTask {
                 urls: vec![url.clone()],
                 dest: dest_dir.join(fname),
                 checksum: sha512.clone().map(Checksum::Sha512),
                 label: fname.clone(),
+                expected_size: *size_opt,
             })
             .collect();
         let batch_code = match kind {
             ContentPackKind::ResourcePack => "download_resourcepacks",
             ContentPackKind::ShaderPack => "download_shaders",
         };
-        let stats = downloader.download_many(batch_code, tasks, sink).await?;
-        sink.completed("batch_download", stats.to_params(kind.dir_name()));
+        let _stats = downloader.download_many(batch_code, tasks, sink).await?;
 
         for (proj, ver, fname, url, sha512_opt, sha1_opt, size_opt) in remote_planned {
             let dest = dest_dir.join(&fname);

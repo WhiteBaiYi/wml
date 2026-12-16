@@ -11,7 +11,7 @@ use sha2::{Digest, Sha512};
 use crate::config::atomic_write_str;
 use crate::download::{Checksum, DownloadTask, Downloader};
 use crate::error::{Result, WmlError};
-use crate::events::{EventSink, EventSinkExt};
+use crate::events::EventSink;
 use crate::minecraft::{Instance, LoaderKind};
 
 pub const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
@@ -771,11 +771,11 @@ pub async fn add_mods(
                 dest,
                 checksum,
                 label: file.filename.clone(),
+                expected_size: file.size,
             });
         }
 
-        let stats = downloader.download_many("download_mods", tasks, sink).await?;
-        sink.completed("batch_download", stats.to_params("mods"));
+        let _stats = downloader.download_many("download_mods", tasks, sink).await?;
 
         for (proj, ver, file, required_by) in planned {
             let dest = mods_dir.join(&file.filename);
@@ -1111,11 +1111,11 @@ pub async fn update_mods(
             dest: mods_dir.join(dest_name),
             checksum,
             label: file.filename.clone(),
+            expected_size: file.size,
         });
     }
 
-    let stats = downloader.download_many("update_mods", tasks, sink).await?;
-    sink.completed("batch_download", stats.to_params("mod_updates"));
+    let _stats = downloader.download_many("update_mods", tasks, sink).await?;
 
     let mut meta = ModsMetadata::load(meta_path)?;
     for (old_mod, latest, file) in to_download {
