@@ -24,7 +24,7 @@
 - **实例全生命周期 + 实例内容一站式管理（`wml inst` / `wml i`）**：
   - 实例操作：`run (r)`、`add (a)`（同时支持原版/加载器安装与本地 `.mrpack`/`.zip`/`.tar.gz`/`.7z` 整合包导入）、`list (ls)`、`info (in)`、`use (u)`、`set (s)`（Java、内存、JVM、窗口、隔离、系统/自定义 LWJGL & OpenAL、Quick Play）、`update (up)`（加载器安全升级与失败回滚）、`remove (rm)`、`search (q)`（远端原版与加载器版本原地翻页检索）、`alias (al)`，以及 **标准 Modrinth `.mrpack` 导出（`export / ex`）**。
   - 实例内容（默认作用于默认实例，均支持 `-t, --target <实例|ID|别名|default|latest>`）：
-    - `mod (m)`：Modrinth 原地翻页搜索、批量安装多 Mod 与依赖状态汇报、SHA-512 识别、检查/更新、启停、删除。
+    - `mod (m)`：Modrinth 原地翻页搜索、批量安装多 Mod 与依赖状态汇报、SHA-512 识别、检查/更新、启停、删除，以及 CurseForge 受限 Mod 交互式引导与下载目录自动监听归位（`fix / fx`）。
     - `world (w)`：读取 `level.dat` NBT 详情、压缩导出 `.zip` 备份、安全删除。
     - `server (sv)`：纯 Rust 读写 `servers.dat` NBT（支持 `--textures prompt|enabled|disabled`）。
     - `resourcepack (rp)` / `shader (sh)`：本地 `.zip`/目录与 Modrinth 搜索、批量安装、启停、删除。

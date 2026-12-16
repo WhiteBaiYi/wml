@@ -605,6 +605,22 @@ pub enum ModCommands {
         #[arg(short = 't', long = "target", value_name = "TARGET")]
         target: Option<String>,
     },
+
+    /// Complete pending restricted CurseForge mods (open in browser, scan or watch Downloads)
+    #[command(name = "fix", alias = "fx")]
+    Fix {
+        /// Target instance (defaults to default instance)
+        #[arg(short = 't', long = "target", value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Extra folder to scan for downloaded `.jar`/`.zip` files (defaults to OS Downloads)
+        #[arg(long = "from", value_name = "DIR")]
+        from: Option<PathBuf>,
+
+        /// Scan and auto-import once without entering interactive mode
+        #[arg(long = "scan-only")]
+        scan_only: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

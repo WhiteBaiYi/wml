@@ -23,10 +23,11 @@ use wml_core::inst::{
     list_loader_versions, list_servers, list_worlds, remove_content_pack, remove_mod,
     remove_server, remove_world, run_minecraft, search_content_packs_page,
     search_modrinth_mods_page, set_content_pack_enabled, set_mod_enabled,
-    summarize_instance_content, update_mods, upgrade_instance_loader, BuildLaunchOptions,
-    ContentPackKind, InstallRequest, InstallState, Instance, InstanceRegistry, LoaderKind,
-    ModSearchPage, ModpackInstallOptions, MrpackExportOptions, NativeLibOverride, RunOptions,
-    VersionManifest, VersionMetadata,
+    summarize_instance_content, sync_pending_mods, update_mods, upgrade_instance_loader,
+    user_downloads_dir, BuildLaunchOptions, ContentPackKind, InstallRequest, InstallState,
+    Instance, InstanceRegistry, LoaderKind, ModSearchPage, ModpackInstallOptions,
+    MrpackExportOptions, NativeLibOverride, PendingModsChecklist, RunOptions, VersionManifest,
+    VersionMetadata, PENDING_MODS_FILENAME,
 };
 use wml_core::java::{
     discover_all_javas, install_official_java_runtime, lookup_local_or_managed_java,
@@ -47,12 +48,13 @@ use crate::cli::args::{
 use crate::cli::init_wizard::{prompt_line, prompt_yes_no, run_init_wizard};
 use crate::i18n::{current_language, is_zh, tr};
 use crate::render::{
-    emit_response, AuthAccountRow, AuthInfoData, AuthListData, AuthMutationData, CfgInitData,
-    CfgKeyData, CfgListData, CfgPathsData, CfgResetData, HumanRender, InstAddData, InstAliasListData,
-    InstAliasMutationData, InstAliasRow, InstInfoData, InstListData, InstListItem, InstRemoveData,
-    InstRunData, InstSetData, InstUpdateData, InstUseData, JavaAddData, JavaListData,
-    JavaRemoveData, JavaUseData, LogCleanData, LogExportData, LogListData, ModAddData, ModListData,
-    ModMutationData, ModUpdateData, PackAddData, PackListData, PackMutationData, ServerListData,
+    emit_response, render_pending_mods_table, AuthAccountRow, AuthInfoData, AuthListData,
+    AuthMutationData, CfgInitData, CfgKeyData, CfgListData, CfgPathsData, CfgResetData,
+    HumanRender, InstAddData, InstAliasListData, InstAliasMutationData, InstAliasRow, InstInfoData,
+    InstListData, InstListItem, InstRemoveData, InstRunData, InstSetData, InstUpdateData,
+    InstUseData, JavaAddData, JavaListData, JavaRemoveData, JavaUseData, LogCleanData,
+    LogExportData, LogListData, ModAddData, ModFixData, ModListData, ModMutationData,
+    ModUpdateData, PackAddData, PackListData, PackMutationData, ServerListData,
     ServerMutationData, WorldExportData, WorldInfoData, WorldListData, WorldRemoveData,
 };
 use crate::ui::progress::IndicatifEventSink;
@@ -617,6 +619,21 @@ async fn handle_inst_add(
         (inst, Vec::new())
     };
 
+    // If restricted CurseForge mods remain, guide the user interactively right away.
+    let pending_path = instance.instance_dir(&ctx.paths).join(PENDING_MODS_FILENAME);
+    let mut pending = PendingModsChecklist::load(&pending_path)?;
+    if !pending.items.is_empty()
+        && !ctx.json
+        && !ctx.quiet
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        let game_dir = instance.game_dir(&ctx.paths, ctx.config.isolate_versions);
+        run_pending_mods_assistant(&instance.name, &game_dir, &pending_path, None, &ctx.theme())
+            .await?;
+        pending = PendingModsChecklist::load(&pending_path)?;
+    }
+
     let selected = ctx.state.selected_instance.as_deref() == Some(instance.name.as_str());
     let resp = CoreResponse::ok(
         "inst",
@@ -625,6 +642,7 @@ async fn handle_inst_add(
             instance,
             selected,
             warnings,
+            pending_mods: pending.items,
         },
     );
     ctx.emit(&resp);
@@ -680,6 +698,9 @@ fn handle_inst_info(target: Option<String>, ctx: &AppContext) -> Result<()> {
         ctx.paths.data_dir.clone()
     };
     let content = summarize_instance_content(&game_dir, &inst_dir);
+    let pending_mods = PendingModsChecklist::load(&inst_dir.join(PENDING_MODS_FILENAME))
+        .map(|p| p.items.len())
+        .unwrap_or(0);
     let selected = ctx.state.selected_instance.as_deref() == Some(inst.name.as_str());
 
     let resp = CoreResponse::ok(
@@ -697,6 +718,7 @@ fn handle_inst_info(target: Option<String>, ctx: &AppContext) -> Result<()> {
             effective_isolated: launch_cfg.isolate,
             instance_config: inst_cfg,
             content,
+            pending_mods,
         },
     );
     ctx.emit(&resp);
@@ -1189,14 +1211,19 @@ async fn handle_inst_mod(action: ModCommands, ctx: &AppContext) -> Result<()> {
             let inst = ctx.resolve_target_instance(target.as_deref())?;
             let game_dir = inst.game_dir(&ctx.paths, ctx.config.isolate_versions);
             let mods_dir = game_dir.join("mods");
-            let meta_path = inst.instance_dir(&ctx.paths).join("mods-meta.json");
+            let inst_dir = inst.instance_dir(&ctx.paths);
+            let meta_path = inst_dir.join("mods-meta.json");
             let mods = list_installed_mods(&mods_dir, &meta_path)?;
+            let pending_count = PendingModsChecklist::load(&inst_dir.join(PENDING_MODS_FILENAME))
+                .map(|p| p.items.len())
+                .unwrap_or(0);
             let resp = CoreResponse::ok(
                 "inst",
                 "mod.list",
                 ModListData {
                     instance: inst.name,
                     mods,
+                    pending_count,
                 },
             );
             ctx.emit(&resp);
@@ -1381,6 +1408,60 @@ async fn handle_inst_mod(action: ModCommands, ctx: &AppContext) -> Result<()> {
                     instance: inst.name,
                     action: "remove".into(),
                     mod_entry: entry,
+                },
+            );
+            ctx.emit(&resp);
+            Ok(())
+        }
+        ModCommands::Fix {
+            target,
+            from,
+            scan_only,
+        } => {
+            let inst = ctx.resolve_target_instance(target.as_deref())?;
+            let game_dir = inst.game_dir(&ctx.paths, ctx.config.isolate_versions);
+            let pending_path = inst.instance_dir(&ctx.paths).join(PENDING_MODS_FILENAME);
+            let interactive = !scan_only
+                && !ctx.json
+                && !ctx.quiet
+                && io::stdin().is_terminal()
+                && io::stdout().is_terminal();
+
+            if interactive {
+                let pending = PendingModsChecklist::load(&pending_path)?;
+                if !pending.items.is_empty() {
+                    run_pending_mods_assistant(
+                        &inst.name,
+                        &game_dir,
+                        &pending_path,
+                        from,
+                        &ctx.theme(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+
+            let mut checklist = PendingModsChecklist::load(&pending_path)?;
+            let mut scan_dirs = Vec::new();
+            if let Some(dir) = from {
+                scan_dirs.push(dir);
+            }
+            if let Some(dl_dir) = user_downloads_dir() {
+                if !scan_dirs.contains(&dl_dir) {
+                    scan_dirs.push(dl_dir);
+                }
+            }
+            let (report, remaining) = sync_pending_mods(&checklist.items, &game_dir, &scan_dirs)?;
+            checklist.items = remaining;
+            checklist.save_or_remove(&pending_path)?;
+
+            let resp = CoreResponse::ok(
+                "inst",
+                "mod.fix",
+                ModFixData {
+                    instance: inst.name,
+                    report,
                 },
             );
             ctx.emit(&resp);
@@ -2126,6 +2207,311 @@ fn handle_tools(action: ToolsCommands, ctx: &AppContext) -> Result<()> {
             ctx.emit(&resp);
             Ok(())
         }
+    }
+}
+
+// ── Guided Pending Mods Completion Assistant ─────────────────────────────────
+
+async fn run_pending_mods_assistant(
+    instance_name: &str,
+    game_dir: &Path,
+    pending_path: &Path,
+    extra_scan_dir: Option<PathBuf>,
+    theme: &Theme,
+) -> Result<()> {
+    let mut checklist = PendingModsChecklist::load(pending_path)?;
+    if checklist.items.is_empty() {
+        return Ok(());
+    }
+
+    // Keep the initial list so completed rows turn green in place instead of disappearing abruptly.
+    let session_items = checklist.items.clone();
+    let mut scan_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(extra) = extra_scan_dir {
+        scan_dirs.push(extra);
+    }
+    if let Some(dl_dir) = user_downloads_dir() {
+        if !scan_dirs.contains(&dl_dir) {
+            scan_dirs.push(dl_dir);
+        }
+    }
+
+    let zh = is_zh();
+    let mut notice_line: Option<String> = None;
+
+    loop {
+        let (report, remaining) = sync_pending_mods(&session_items, game_dir, &scan_dirs)?;
+        checklist.items = remaining;
+        checklist.save_or_remove(pending_path)?;
+
+        clear_screen_in_place();
+        render_pending_mods_table(instance_name, &report, theme);
+
+        if let Some(msg) = notice_line.take() {
+            println!("\n  {msg}");
+        }
+
+        if report.remaining == 0 {
+            println!(
+                "\n{} {}",
+                theme.bold_green("✓"),
+                if zh {
+                    format!("全部 {} 个待补充 Mod 已校验并归位完成！", report.total)
+                } else {
+                    format!("All {} pending mod(s) verified and imported!", report.total)
+                }
+            );
+            return Ok(());
+        }
+
+        println!();
+        if zh {
+            println!(
+                "  {}",
+                theme.dim("操作: [o] 浏览器打开待下项(每次最多5个) | [o 编号] 打开指定项 | [s] 扫描下载目录(或 s <路径>)")
+            );
+            println!(
+                "  {}",
+                theme.dim("      [w] 自动监听下载目录并归位(推荐) | [l] 显示链接 | [q] 稍后继续 (wml i m fx)")
+            );
+        } else {
+            println!(
+                "  {}",
+                theme.dim("Actions: [o] open missing in browser (up to 5) | [o #] open item | [s] scan Downloads (or s <path>)")
+            );
+            println!(
+                "  {}",
+                theme.dim("         [w] auto-watch Downloads (recommended) | [l] show URLs | [q] save & resume later (wml i m fx)")
+            );
+        }
+
+        let input = prompt_line(if zh { "\n请选择操作 [o/s/w/l/q]: " } else { "\nChoose action [o/s/w/l/q]: " })?;
+        let trimmed = input.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        if lower == "q" || lower == "quit" || lower == "exit" {
+            return Ok(());
+        } else if lower.is_empty() || lower == "s" || lower == "scan" {
+            let (r2, rem2) = sync_pending_mods(&session_items, game_dir, &scan_dirs)?;
+            checklist.items = rem2;
+            checklist.save_or_remove(pending_path)?;
+            notice_line = Some(if r2.newly_imported > 0 {
+                theme.bold_green(&if zh {
+                    format!("本次扫描自动归位 {} 个文件！", r2.newly_imported)
+                } else {
+                    format!("Imported {} new file(s)!", r2.newly_imported)
+                })
+            } else {
+                theme.dim(if zh {
+                    "暂未在下载目录发现新的匹配文件（浏览器尚未下载完成的文件会被自动跳过）。"
+                } else {
+                    "No new matching completed downloads found yet."
+                })
+            });
+        } else if let Some(path_arg) = trimmed
+            .strip_prefix("s ")
+            .or_else(|| trimmed.strip_prefix("S "))
+            .or_else(|| trimmed.strip_prefix("scan "))
+        {
+            let custom = PathBuf::from(path_arg.trim().trim_matches('"'));
+            if custom.is_dir() {
+                if !scan_dirs.contains(&custom) {
+                    scan_dirs.insert(0, custom.clone());
+                }
+                notice_line = Some(theme.cyan(&if zh {
+                    format!("已添加并扫描目录: {}", custom.display())
+                } else {
+                    format!("Added & scanning folder: {}", custom.display())
+                }));
+            } else {
+                notice_line = Some(theme.bold_yellow(&if zh {
+                    format!("目录不存在: {}", custom.display())
+                } else {
+                    format!("Directory not found: {}", custom.display())
+                }));
+            }
+        } else if lower == "o" || lower == "open" || lower.starts_with("o ") || lower.starts_with("open ") {
+            let arg = trimmed
+                .split_once(' ')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            let indices = select_pending_indices(&report, arg);
+            if indices.is_empty() {
+                notice_line = Some(theme.bold_yellow(if zh {
+                    "未找到对应的待下载编号（示例: `o`、`o 2` 或 `o 1-5`）。"
+                } else {
+                    "No matching pending item index (examples: `o`, `o 2`, or `o 1-5`)."
+                }));
+            } else {
+                let mut opened = 0usize;
+                for &idx in &indices {
+                    if let Some(st) = report.statuses.get(idx) {
+                        if open_url_in_browser(&st.item.download_page_url).is_ok() {
+                            opened += 1;
+                        }
+                    }
+                }
+                notice_line = Some(theme.cyan(&if zh {
+                    format!("已在浏览器打开 {opened} 个官方下载页面，下载完成后输入 `s` 扫描或 `w` 自动监听归位。")
+                } else {
+                    format!("Opened {opened} official download page(s) in browser; press `s` to scan or `w` to auto-watch.")
+                }));
+            }
+        } else if lower == "w" || lower == "watch" {
+            let done = watch_pending_mods_until_done(
+                instance_name,
+                &session_items,
+                game_dir,
+                pending_path,
+                &scan_dirs,
+                theme,
+            )
+            .await?;
+            if done {
+                return Ok(());
+            }
+            notice_line = Some(theme.dim(if zh {
+                "已退出自动监听模式，你可以继续执行其它操作。"
+            } else {
+                "Exited watch mode."
+            }));
+        } else if lower == "l" || lower == "links" {
+            println!();
+            for (idx, st) in report.statuses.iter().enumerate() {
+                if !st.installed {
+                    println!(
+                        "  {} {}  {}",
+                        theme.bold_yellow(&format!("[{}]", idx + 1)),
+                        theme.bold(&st.item.name),
+                        theme.cyan(&st.item.download_page_url)
+                    );
+                }
+            }
+            let _ = prompt_line(if zh { "\n按回车返回清单..." } else { "\nPress Enter to return..." });
+        }
+    }
+}
+
+async fn watch_pending_mods_until_done(
+    instance_name: &str,
+    session_items: &[wml_core::inst::ManualCurseForgeMod],
+    game_dir: &Path,
+    pending_path: &Path,
+    scan_dirs: &[PathBuf],
+    theme: &Theme,
+) -> Result<bool> {
+    let zh = is_zh();
+    let mut last_satisfied = usize::MAX;
+    let mut checklist = PendingModsChecklist::load(pending_path)?;
+
+    loop {
+        let (report, remaining) = sync_pending_mods(session_items, game_dir, scan_dirs)?;
+        checklist.items = remaining;
+        checklist.save_or_remove(pending_path)?;
+
+        if report.satisfied != last_satisfied {
+            last_satisfied = report.satisfied;
+            clear_screen_in_place();
+            render_pending_mods_table(instance_name, &report, theme);
+            if report.remaining == 0 {
+                println!(
+                    "\n{} {}",
+                    theme.bold_green("✓"),
+                    if zh {
+                        format!("全部 {} 个待补充 Mod 已自动校验并归位完成！", report.total)
+                    } else {
+                        format!("All {} pending mod(s) auto-imported and verified!", report.total)
+                    }
+                );
+                return Ok(true);
+            }
+            println!(
+                "\n  {} {}",
+                theme.bold_cyan("●"),
+                if zh {
+                    "自动监听中：在浏览器完成下载后将自动校验并归位（按 Ctrl+C 返回菜单）..."
+                } else {
+                    "Watching Downloads: completed files will auto-import in place (press Ctrl+C to return)..."
+                }
+            );
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                return Ok(false);
+            }
+        }
+    }
+}
+
+fn select_pending_indices(report: &wml_core::inst::PendingModsReport, arg: &str) -> Vec<usize> {
+    if arg.is_empty() {
+        return report
+            .statuses
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.installed)
+            .map(|(i, _)| i)
+            .take(5)
+            .collect();
+    }
+    if let Some((a, b)) = arg.split_once('-') {
+        if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+            let lo = start.max(1);
+            let hi = end.min(report.statuses.len());
+            if lo <= hi {
+                return (lo - 1..hi).collect();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for tok in arg.split(|c: char| c.is_whitespace() || c == ',') {
+        if let Ok(n) = tok.parse::<usize>() {
+            if n >= 1 && n <= report.statuses.len() {
+                out.push(n - 1);
+            }
+        }
+    }
+    out
+}
+
+fn open_url_in_browser(url: &str) -> io::Result<()> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open non-HTTP(S) URL",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(())
     }
 }
 
