@@ -17,12 +17,16 @@ use crate::loader::{install_instance_with_stages, install_step_count, InstallReq
 use crate::minecraft::{Instance, InstanceRegistry, LoaderKind};
 use crate::modpack::archive::{copy_dir_recursive, extract_archive, safe_extract_path, ArchiveFormat};
 use crate::modpack::curseforge::{
-    resolve_curseforge_api_key, resolve_curseforge_modpack_files, CurseForgeFileRef,
+    default_downloads_dir, reconcile_pending_mods, resolve_curseforge_api_key,
+    resolve_curseforge_modpack_files, CurseForgeFileRef, PendingModsFile, PENDING_MODS_FILE,
+    PENDING_MODS_SCHEMA_VERSION,
 };
 
 pub use curseforge::{
-    resolve_curseforge_api_key as get_curseforge_api_key, ManualCurseForgeMod,
-    ResolvedCurseForgeFiles,
+    default_downloads_dir as user_downloads_dir, reconcile_pending_mods as sync_pending_mods,
+    resolve_curseforge_api_key as get_curseforge_api_key, ManualCurseForgeMod, PendingModStatus,
+    PendingModsFile as PendingModsChecklist, PendingModsReport, ResolvedCurseForgeFiles,
+    PENDING_MODS_FILE as PENDING_MODS_FILENAME,
 };
 pub use export::{export_mrpack, MrpackExportOptions, MrpackExportReport};
 
@@ -471,7 +475,7 @@ async fn install_curseforge(
     .await?;
 
     let game_dir = instance.instance_dir(paths);
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
 
     if let Some(api_key) = cf_api_key.filter(|_| !required_refs.is_empty()) {
         stages.next_with(
@@ -487,30 +491,51 @@ async fn install_curseforge(
         let resolved =
             resolve_curseforge_modpack_files(&required_refs, &game_dir, &api_key, downloader)
                 .await?;
+        if resolved.resolved_via_modrinth > 0 {
+            sink.completed(
+                "curseforge_modrinth_fallback",
+                params_from([("count", resolved.resolved_via_modrinth.to_string())]),
+            );
+        }
         if !resolved.tasks.is_empty() {
             let _stats = downloader
                 .download_many("download_modpack_files", resolved.tasks, sink)
                 .await?;
         }
+
+        let pending_path = instance.instance_dir(paths).join(PENDING_MODS_FILE);
         if !resolved.manual_downloads.is_empty() {
-            warn!(
-                count = resolved.manual_downloads.len(),
-                "some CurseForge mods prohibit third-party distribution and must be downloaded manually"
-            );
-            sink.notice_warn(
-                "curseforge_restricted_mods",
-                params_from([
-                    ("count", resolved.manual_downloads.len().to_string()),
-                    ("mods_dir", game_dir.join("mods").display().to_string()),
-                ]),
-            );
-            for item in &resolved.manual_downloads {
-                let fname = item.file_name.as_deref().unwrap_or("(see page)");
-                warnings.push(format!(
-                    "[{}] {} ({}) -> {}",
-                    item.target_dir, item.name, fname, item.download_page_url
-                ));
+            let scan_dirs: Vec<PathBuf> = default_downloads_dir().into_iter().collect();
+            let (report, remaining) =
+                reconcile_pending_mods(&resolved.manual_downloads, &game_dir, &scan_dirs)?;
+            if report.newly_imported > 0 {
+                sink.completed(
+                    "pending_mods_imported",
+                    params_from([("count", report.newly_imported.to_string())]),
+                );
             }
+            PendingModsFile {
+                schema_version: PENDING_MODS_SCHEMA_VERSION,
+                modpack_name: Some(manifest.name.clone()),
+                items: remaining.clone(),
+            }
+            .save_or_remove(&pending_path)?;
+
+            if !remaining.is_empty() {
+                warn!(
+                    count = remaining.len(),
+                    "some CurseForge mods prohibit third-party distribution and await manual download"
+                );
+                sink.notice_warn(
+                    "curseforge_restricted_mods",
+                    params_from([
+                        ("count", remaining.len().to_string()),
+                        ("mods_dir", game_dir.join("mods").display().to_string()),
+                    ]),
+                );
+            }
+        } else {
+            PendingModsFile::default().save_or_remove(&pending_path)?;
         }
     } else if !required_refs.is_empty() {
         warn!(

@@ -1070,6 +1070,22 @@ fn format_completed_label(code: &str, params: &BTreeMap<String, String>) -> Stri
                 format!("Applied {count} override files")
             }
         }
+        "curseforge_modrinth_fallback" => {
+            let count = param(params, "count");
+            if zh {
+                format!("已通过 Modrinth 官方源自动匹配 {count} 个 CurseForge 受限 Mod")
+            } else {
+                format!("Matched {count} CurseForge-restricted mod(s) via official Modrinth SHA-1")
+            }
+        }
+        "pending_mods_imported" => {
+            let count = param(params, "count");
+            if zh {
+                format!("已从系统下载目录自动校验并归位 {count} 个待补充 Mod")
+            } else {
+                format!("Auto-imported {count} pending mod(s) from Downloads folder")
+            }
+        }
         other => other.to_string(),
     }
 }

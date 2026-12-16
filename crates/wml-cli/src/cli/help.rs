@@ -196,7 +196,7 @@ fn render_inst_help() -> String {
   export (ex) [目标] -o <包>  导出为标准 Modrinth `.mrpack` 整合包
 
 实例内容（默认操作默认实例，均支持 `-t, --target <实例>` 指定目标）:
-  mod (m)                     管理实例 Mod（ls / q / a / up / on / off / rm）
+  mod (m)                     管理实例 Mod（ls / q / a / up / on / off / rm / fx）
   world (w)                   管理世界存档（ls / in / ex / rm）
   server (sv)                 管理服务器列表 servers.dat（ls / a / rm）
   resourcepack (rp)           管理材质包（ls / q / a / on / off / rm）
@@ -226,7 +226,7 @@ Instance Actions:
   export (ex) [TARGET] -o     Export an instance as a standard Modrinth `.mrpack`
 
 Instance Content (defaults to active instance; all accept `-t, --target <TARGET>`):
-  mod (m)                     Manage mods (ls / q / a / up / on / off / rm)
+  mod (m)                     Manage mods (ls / q / a / up / on / off / rm / fx)
   world (w)                   Manage singleplayer worlds (ls / in / ex / rm)
   server (sv)                 Manage servers.dat entries (ls / a / rm)
   resourcepack (rp)           Manage resource packs (ls / q / a / on / off / rm)
@@ -406,6 +406,7 @@ fn localized_command_about(path: &[String], cmd: &Command) -> String {
         "wml inst mod enable" => "启用已禁用的 Mod",
         "wml inst mod disable" => "禁用 Mod 而不删除文件",
         "wml inst mod remove" => "删除指定 Mod",
+        "wml inst mod fix" => "补全待手动下载的 CurseForge 受限 Mod（支持一键开网页与自动监听归位）",
         "wml inst world" => "管理实例世界存档 saves/（简写: wml i w）",
         "wml inst world list" => "列出实例中的世界存档",
         "wml inst world info" => "查看世界存档详情（level.dat NBT、文件数与大小）",
@@ -449,6 +450,8 @@ fn localized_arg_help(id: &str, arg: &clap::Arg) -> String {
         "no_deps" => "跳过自动安装必需的 Modrinth 依赖 Mod",
         "concurrency" => "临时覆盖本次下载的最大并发数（1..=64）",
         "timeout" => "临时覆盖本次流式下载的空闲读取超时秒数（1..=600）",
+        "from" => "额外指定待扫描的本地下载目录（默认自动扫描系统 Downloads 目录）",
+        "scan_only" => "仅执行一次扫描归位，不进入交互式引导界面",
         _ => return arg.get_help().map(|s| s.to_string()).unwrap_or_default(),
     }
     .to_string()

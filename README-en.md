@@ -21,7 +21,7 @@ A fast, lightweight, cross-platform command-line launcher for Java Edition writt
 - **Complete Instance Lifecycle & Content Management (`wml inst` / `wml i`)**:
   - Instance actions: `run (r)`, `add (a)` (installs MC versions + loaders or imports local `.mrpack`/`.zip`/`.tar.gz`/`.7z` modpacks), `list (ls)`, `info (in)`, `use (u)`, `set (s)` (Java, memory, JVM args, window, isolation, system/custom LWJGL & OpenAL, Quick Play), `update (up)` (safe loader upgrades with `version.json` rollback), `remove (rm)`, `search (q)` (in-place paginated remote version lookup), `alias (al)`, and **standard Modrinth `.mrpack` export (`export / ex`)**.
   - Instance content (defaults to active instance; all accept `-t, --target <INSTANCE|ID|ALIAS|default|latest>`):
-    - `mod (m)`: in-place paginated Modrinth search, multi-mod batch install with dependency failure reporting, SHA-512 recognition, updates, enable/disable, remove.
+    - `mod (m)`: in-place paginated Modrinth search, multi-mod batch install with dependency failure reporting, SHA-512 recognition, updates, enable/disable, remove, and guided browser/Downloads auto-import for restricted CurseForge mods (`fix / fx`).
     - `world (w)`: `level.dat` NBT inspection, `.zip` backup export, safe deletion.
     - `server (sv)`: pure-Rust `servers.dat` NBT management (`--textures prompt|enabled|disabled`).
     - `resourcepack (rp)` & `shader (sh)`: local `.zip`/folder & Modrinth search, batch add, enable/disable, remove.

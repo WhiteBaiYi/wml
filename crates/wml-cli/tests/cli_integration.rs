@@ -761,3 +761,101 @@ fn download_tuning_config_keys_and_cli_override_flags_work() {
     assert!(raw.contains("download_retries = 4"));
     assert!(raw.contains("progress_slots = 6"));
 }
+
+#[test]
+fn inst_mod_fix_scans_imports_and_clears_pending_mods_checklist() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("game");
+    let secrets = tmp.path().join("secrets");
+    let downloads = tmp.path().join("downloads");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&secrets).unwrap();
+    fs::create_dir_all(&downloads).unwrap();
+
+    seed_ready_instance(&dir, 1, "cf-pack", "neoforge", Some("21.1.100"));
+    assert!(wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["i", "u", "1"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let inst_dir = dir.join("versions").join("cf-pack");
+    let pending_json = serde_json::json!({
+        "schema_version": 1,
+        "modpack_name": "CF Test Pack",
+        "items": [
+            {
+                "project_id": 100,
+                "file_id": 200,
+                "name": "Cool Mod",
+                "file_name": "cool-mod.jar",
+                "target_dir": "mods",
+                "download_page_url": "https://www.curseforge.com/minecraft/mc-mods/cool-mod/download/200"
+            },
+            {
+                "project_id": 101,
+                "file_id": 201,
+                "name": "Missing Pack",
+                "file_name": "missing-pack.zip",
+                "target_dir": "resourcepacks",
+                "download_page_url": "https://www.curseforge.com/minecraft/texture-packs/missing/download/201"
+            }
+        ]
+    });
+    fs::write(
+        inst_dir.join("pending-mods.json"),
+        serde_json::to_string_pretty(&pending_json).unwrap(),
+    )
+    .unwrap();
+
+    // Place browser-renamed copy of cool-mod.jar into downloads folder
+    fs::write(downloads.join("cool-mod (1).jar"), b"fake-cool-mod-jar").unwrap();
+
+    // Pass 1: `wml i m fx --from <downloads> --scan-only --json` imports cool-mod.jar, 1 remains
+    let out1 = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "m", "fx", "--scan-only", "--from"])
+        .arg(&downloads)
+        .output()
+        .expect("i m fx");
+    assert!(out1.status.success(), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["module"], "inst");
+    assert_eq!(j1["action"], "mod.fix");
+    assert_eq!(j1["data"]["report"]["total"], 2);
+    assert_eq!(j1["data"]["report"]["satisfied"], 1);
+    assert_eq!(j1["data"]["report"]["newly_imported"], 1);
+    assert_eq!(j1["data"]["report"]["remaining"], 1);
+    assert!(inst_dir.join("mods").join("cool-mod.jar").is_file());
+    assert!(inst_dir.join("pending-mods.json").is_file());
+
+    // `wml i m ls --json` exposes `pending_count == 1`
+    let mls = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "m", "ls"])
+        .output()
+        .expect("i m ls");
+    assert!(mls.status.success());
+    let mj: serde_json::Value = serde_json::from_slice(&mls.stdout).unwrap();
+    assert_eq!(mj["data"]["pending_count"], 1);
+
+    // Pass 2: drop missing-pack.zip -> auto-imports into resourcepacks/ and deletes pending-mods.json
+    fs::write(downloads.join("missing-pack.zip"), b"fake-rp-zip").unwrap();
+    let out2 = wml_cmd(&secrets)
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "i", "m", "fx", "--scan-only", "--from"])
+        .arg(&downloads)
+        .output()
+        .expect("i m fx 2");
+    assert!(out2.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["data"]["report"]["remaining"], 0);
+    assert!(inst_dir.join("resourcepacks").join("missing-pack.zip").is_file());
+    assert!(!inst_dir.join("pending-mods.json").exists());
+}

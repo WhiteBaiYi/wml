@@ -6,7 +6,8 @@ use wml_core::cfg::{Config, InstanceConfig};
 use wml_core::inst::{
     AddContentPacksOutcome, AddModOutcome, ContentPackEntry, ContentPackKind, InstallState,
     InstalledMod, Instance, InstanceContentCounts, LoaderKind, LoaderUpgradeCheck,
-    LoaderUpgradeOutcome, ModUpdateStatus, MrpackExportReport, ServerEntry, WorldInfo,
+    LoaderUpgradeOutcome, ManualCurseForgeMod, ModUpdateStatus, MrpackExportReport,
+    PendingModsReport, ServerEntry, WorldInfo,
 };
 use wml_core::java::{DiscoveredJava, JavaSource, ManagedRuntimeRecord};
 use wml_core::log::{LogCleanReport, LogEntry};
@@ -109,14 +110,13 @@ pub fn render_notice(notice: &CoreNotice) -> String {
         }
         "curseforge_restricted_mods" => {
             let count = get("count");
-            let mods_dir = get("mods_dir");
             if zh {
                 format!(
-                    "有 {count} 个 Mod 作者禁用了第三方启动器分发权限，请点击下方官方链接手动下载并放入 '{mods_dir}'（其余 Mod 已自动下载完成）："
+                    "有 {count} 个 Mod 作者禁用了第三方分发权限，需要通过浏览器完成补充下载（WML 将引导打开并自动校验归位）。"
                 )
             } else {
                 format!(
-                    "{count} mod(s) disabled third-party distribution; download them manually from the official links below into '{mods_dir}' (all other mods downloaded automatically):"
+                    "{count} mod(s) disabled third-party distribution and need browser download (WML will guide & auto-import them)."
                 )
             }
         }
@@ -1080,6 +1080,12 @@ pub struct InstInfoData {
     pub effective_isolated: bool,
     pub instance_config: InstanceConfig,
     pub content: InstanceContentCounts,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pending_mods: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 impl HumanRender for InstInfoData {
@@ -1276,6 +1282,21 @@ impl HumanRender for InstInfoData {
                 &c.shader_packs.to_string()
             )
         );
+        if self.pending_mods > 0 {
+            let note = if zh {
+                format!("{} 项（运行 `wml i m fx` 补全）", self.pending_mods)
+            } else {
+                format!("{} item(s) (run `wml i m fx`)", self.pending_mods)
+            };
+            println!(
+                "{}",
+                theme.kv(
+                    if zh { "待补充 Mod" } else { "Pending Mods" },
+                    16,
+                    &theme.bold_yellow(&note)
+                )
+            );
+        }
     }
 }
 
@@ -1340,6 +1361,8 @@ pub struct InstAddData {
     pub selected: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_mods: Vec<ManualCurseForgeMod>,
 }
 
 impl HumanRender for InstAddData {
@@ -1370,6 +1393,25 @@ impl HumanRender for InstAddData {
         );
         for w in &self.warnings {
             println!("  {} {w}", theme.bold_yellow("!"));
+        }
+        if !self.pending_mods.is_empty() {
+            println!(
+                "  {} {}",
+                theme.bold_yellow("!"),
+                if zh {
+                    format!(
+                        "尚有 {} 个受限 Mod 待补充，随时运行 `wml i m fx -t {}` 引导打开并自动归位。",
+                        self.pending_mods.len(),
+                        self.instance.name
+                    )
+                } else {
+                    format!(
+                        "{} restricted mod(s) still pending; run `wml i m fx -t {}` anytime to complete them.",
+                        self.pending_mods.len(),
+                        self.instance.name
+                    )
+                }
+            );
         }
     }
 }
@@ -1672,6 +1714,8 @@ impl HumanRender for MrpackExportReport {
 pub struct ModListData {
     pub instance: String,
     pub mods: Vec<InstalledMod>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pending_count: usize,
 }
 
 impl HumanRender for ModListData {
@@ -1687,36 +1731,178 @@ impl HumanRender for ModListData {
                 "  {}",
                 theme.dim(tr("No mods installed in this instance.", "当前实例尚未安装任何 Mod。"))
             );
-            return;
-        }
-        println!(
-            "{}",
-            theme.bold(&format!(
-                "  {}  {}  {}  {}  {}",
-                pad_display_width(if zh { "状态" } else { "STATE" }, 8),
-                pad_display_width(if zh { "名称" } else { "NAME" }, 24),
-                pad_display_width(if zh { "版本" } else { "VERSION" }, 14),
-                pad_display_width(if zh { "来源" } else { "SOURCE" }, 10),
-                if zh { "文件名" } else { "FILE" }
-            ))
-        );
-        println!("  {}", theme.rule(86));
-        for m in &self.mods {
-            let st = if m.enabled {
-                theme.green(&pad_display_width(if zh { "启用" } else { "on" }, 8))
-            } else {
-                theme.yellow(&pad_display_width(if zh { "禁用" } else { "off" }, 8))
-            };
-            let ver = m.version_number.as_deref().unwrap_or("-");
+        } else {
             println!(
-                "  {}  {}  {}  {}  {}",
-                st,
-                theme.bold(&pad_display_width(&m.name, 24)),
-                pad_display_width(ver, 14),
-                theme.cyan(&pad_display_width(&m.source.to_string(), 10)),
-                theme.dim(&m.filename)
+                "{}",
+                theme.bold(&format!(
+                    "  {}  {}  {}  {}  {}",
+                    pad_display_width(if zh { "状态" } else { "STATE" }, 8),
+                    pad_display_width(if zh { "名称" } else { "NAME" }, 24),
+                    pad_display_width(if zh { "版本" } else { "VERSION" }, 14),
+                    pad_display_width(if zh { "来源" } else { "SOURCE" }, 10),
+                    if zh { "文件名" } else { "FILE" }
+                ))
+            );
+            println!("  {}", theme.rule(86));
+            for m in &self.mods {
+                let st = if m.enabled {
+                    theme.green(&pad_display_width(if zh { "启用" } else { "on" }, 8))
+                } else {
+                    theme.yellow(&pad_display_width(if zh { "禁用" } else { "off" }, 8))
+                };
+                let ver = m.version_number.as_deref().unwrap_or("-");
+                println!(
+                    "  {}  {}  {}  {}  {}",
+                    st,
+                    theme.bold(&pad_display_width(&m.name, 24)),
+                    pad_display_width(ver, 14),
+                    theme.cyan(&pad_display_width(&m.source.to_string(), 10)),
+                    theme.dim(&m.filename)
+                );
+            }
+        }
+        if self.pending_count > 0 {
+            println!(
+                "\n  {} {}",
+                theme.bold_yellow("!"),
+                if zh {
+                    format!(
+                        "尚有 {} 个受限 Mod 待补充，运行 `wml i m fx -t {}` 一键打开并自动归位。",
+                        self.pending_count, self.instance
+                    )
+                } else {
+                    format!(
+                        "{} restricted mod(s) pending; run `wml i m fx -t {}` to open & auto-import.",
+                        self.pending_count, self.instance
+                    )
+                }
             );
         }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModFixData {
+    pub instance: String,
+    pub report: PendingModsReport,
+}
+
+impl HumanRender for ModFixData {
+    fn render_human(&self, theme: &Theme) {
+        render_pending_mods_table(&self.instance, &self.report, theme);
+    }
+}
+
+/// Renders a clear, numbered, colorized checklist of pending restricted mods showing exact status,
+/// target subfolder (`mods/`, `resourcepacks/`, `shaderpacks/`), and filename.
+pub fn render_pending_mods_table(instance: &str, report: &PendingModsReport, theme: &Theme) {
+    let zh = is_zh();
+    if report.total == 0 {
+        println!(
+            "{} {}",
+            theme.bold_green("✓"),
+            if zh {
+                format!("实例 '{instance}' 没有待补充的受限 Mod，全部文件已就绪。")
+            } else {
+                format!("Instance '{instance}' has no pending restricted mods; all files are ready.")
+            }
+        );
+        return;
+    }
+
+    let progress_badge = if report.remaining == 0 {
+        theme.bold_green(&if zh {
+            format!("已全部补齐 ({}/{})", report.satisfied, report.total)
+        } else {
+            format!("All complete ({}/{})", report.satisfied, report.total)
+        })
+    } else {
+        theme.bold_yellow(&if zh {
+            format!(
+                "进度: {}/{} 已就绪 · 还缺 {} 项",
+                report.satisfied, report.total, report.remaining
+            )
+        } else {
+            format!(
+                "Progress: {}/{} ready · {} remaining",
+                report.satisfied, report.total, report.remaining
+            )
+        })
+    };
+
+    println!(
+        "{}  {}",
+        theme.section(&if zh {
+            format!("待补充 Mod 清单 — {instance}")
+        } else {
+            format!("Pending Mods Checklist — {instance}")
+        }),
+        progress_badge
+    );
+
+    if !report.scanned_dirs.is_empty() {
+        let dirs_str = report
+            .scanned_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "  {}",
+            theme.dim(&if zh {
+                format!("自动扫描目录: {dirs_str}  →  自动归位至实例对应目录")
+            } else {
+                format!("Scanning: {dirs_str}  ->  auto-importing into instance folders")
+            })
+        );
+    }
+
+    println!(
+        "\n{}",
+        theme.bold(&format!(
+            "  {}  {}  {}  {}  {}",
+            pad_display_width("#", 4),
+            pad_display_width(if zh { "状态" } else { "STATUS" }, 12),
+            pad_display_width(if zh { "Mod 名称" } else { "MOD" }, 26),
+            pad_display_width(if zh { "归位目录" } else { "FOLDER" }, 15),
+            if zh { "文件名" } else { "FILE" }
+        ))
+    );
+    println!("  {}", theme.rule(92));
+
+    for (idx, st) in report.statuses.iter().enumerate() {
+        let num = format!("{}", idx + 1);
+        let status_cell = if st.installed {
+            if st.newly_imported {
+                theme.bold_green(&pad_display_width(
+                    if zh { "✓ 刚归位" } else { "✓ imported" },
+                    12,
+                ))
+            } else {
+                theme.green(&pad_display_width(
+                    if zh { "✓ 已就绪" } else { "✓ ready" },
+                    12,
+                ))
+            }
+        } else {
+            theme.bold_yellow(&pad_display_width(
+                if zh { "○ 待下载" } else { "○ missing" },
+                12,
+            ))
+        };
+        let name_short = crate::ui::style::clean_and_truncate_display(&st.item.name, 26);
+        let folder = format!("{}/", st.item.target_dir);
+        let fname = st.item.file_name.as_deref().unwrap_or("(见页面)");
+        let fname_short = crate::ui::style::clean_and_truncate_display(fname, 30);
+
+        println!(
+            "  {}  {}  {}  {}  {}",
+            theme.dim(&pad_display_width(&num, 4)),
+            status_cell,
+            theme.bold(&pad_display_width(&name_short, 26)),
+            theme.cyan(&pad_display_width(&folder, 15)),
+            theme.dim(&fname_short)
+        );
     }
 }
 
