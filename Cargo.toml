@@ -4,6 +4,9 @@ members = [
     "crates/wml-core",
     "crates/wml-cli",
 ]
+exclude = [
+    "apps/wml-gui/src-tauri",
+]
 default-members = [
     "crates/wml-cli",
     "crates/wml-core",

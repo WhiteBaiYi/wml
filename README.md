@@ -54,6 +54,18 @@ WML_MSA_CLIENT_ID="你的-client-id" WML_CURSEFORGE_API_KEY="你的-cf-api-key" 
 
 编译产物位于 `target/release/wml`（Windows 为 `target\release\wml.exe`）。
 
+### 方式三：运行或构建桌面图形端（WML GUI，Tauri v2）
+轻量跨平台桌面端位于独立目录 `apps/wml-gui/`（已在根 `Cargo.toml` 中排除，不影响纯 Rust 6 平台 CLI 构建），直接复用 `wml-core` 全部业务逻辑，支持 2D 皮肤/披风衣柜、实例与模组管理、实时日志、拖拽导入整合包与全局下载浮窗：
+
+```bash
+cd apps/wml-gui
+npm install
+npm run tauri dev    # 开发模式运行
+npm run tauri build  # 本地构建发行安装包（可传入 WML_MSA_CLIENT_ID / WML_CURSEFORGE_API_KEY）
+```
+
+> macOS 未签名 `.dmg` 安装后若提示无法验证开发者，可执行 `xattr -cr /Applications/WML.app`。
+
 ---
 
 ## 快速上手

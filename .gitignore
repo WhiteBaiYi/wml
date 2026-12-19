@@ -1,2 +1,6 @@
 /target
 .cargo/config.toml
+node_modules/
+apps/wml-gui/dist/
+apps/wml-gui/src-tauri/target/
+apps/wml-gui/src-tauri/gen/
