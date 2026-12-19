@@ -653,13 +653,18 @@ async fn run_processor(
     }
 
     debug!(jar = %proc.jar, %main_class, "executing processor");
-    let output = Command::new(java_bin)
-        .arg("-cp")
+    let mut cmd = Command::new(java_bin);
+    cmd.arg("-cp")
         .arg(&classpath)
         .arg(&main_class)
         .args(&args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .output()
         .await
         .map_err(|e| WmlError::Loader {

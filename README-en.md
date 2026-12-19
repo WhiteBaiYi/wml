@@ -51,6 +51,18 @@ WML_MSA_CLIENT_ID="your-client-id" WML_CURSEFORGE_API_KEY="your-cf-api-key" carg
 
 The binary is built at `target/release/wml` (`target\release\wml.exe` on Windows).
 
+### Option 3: Run or Build the Desktop GUI (`apps/wml-gui`, Tauri v2)
+A lightweight cross-platform desktop frontend lives under `apps/wml-gui/` (excluded from the root Cargo workspace so pure-Rust 6-platform CLI builds remain dependency-free). It reuses `wml-core` directly and adds a 2D pixel skin/cape wardrobe, drag-and-drop modpack import, live log viewer, and global multi-slot download drawer:
+
+```bash
+cd apps/wml-gui
+npm install
+npm run tauri dev    # Development mode
+npm run tauri build  # Local desktop bundle (supports WML_MSA_CLIENT_ID / WML_CURSEFORGE_API_KEY)
+```
+
+> On macOS, if an unsigned `.dmg` build triggers Gatekeeper after copying to `/Applications`, run `xattr -cr /Applications/WML.app`.
+
 ---
 
 ## Quick Start

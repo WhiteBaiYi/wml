@@ -1,0 +1,595 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Dynamic bold mineral pigments extracted from current image or live video frame */
+  --pigment-primary: #294fc7;
+  --pigment-primary-hover: #1f40ad;
+  --pigment-primary-deep: #162d80;
+  --pigment-primary-soft: rgba(41, 79, 199, 0.18);
+  --pigment-primary-border: rgba(41, 79, 199, 0.50);
+  --pigment-secondary: #268464;
+  --pigment-secondary-soft: rgba(38, 132, 100, 0.18);
+  --pigment-accent: #d89014;
+  --pigment-accent-soft: rgba(216, 144, 20, 0.22);
+  --pigment-fourth: #c85634;
+  --pigment-fourth-soft: rgba(200, 86, 52, 0.20);
+  --on-primary: #fcfaf5;
+
+  /* Material Design 3 tonal surface tokens */
+  --md-surface: #f6f7fb;
+  --md-surface-container: #eceff7;
+  --md-surface-high: #e2e7f3;
+  --md-outline: #c4cce0;
+  --md-primary-container: #d8e2ff;
+  --md-on-primary-container: #0f2466;
+  --md-secondary-container: #d1efe3;
+
+  /* Bas-relief texture + Liquid Glass mode tokens */
+  --bg-relief-texture: none;
+  --relief-opacity: 0.18;
+  --glass-blur: 14px;
+  --glass-sat: 215%;
+  --wallpaper-veil: rgba(255, 255, 255, 0.01);
+  --glass-text-halo: 0 1px 6px rgba(255, 255, 255, 0.78), 0 0 2px rgba(255, 255, 255, 0.85);
+
+  --glass-bg: rgba(255, 255, 255, 0.12);
+  --glass-bg-strong: rgba(255, 255, 255, 0.56);
+  --glass-sidebar: rgba(255, 255, 255, 0.15);
+  --glass-titlebar: rgba(255, 255, 255, 0.20);
+  --glass-well: rgba(255, 255, 255, 0.11);
+  --glass-border: rgba(255, 255, 255, 0.86);
+  --glass-border-outer: rgba(23, 34, 53, 0.16);
+  --border-subtle: rgba(23, 34, 53, 0.14);
+
+  --glass-shadow:
+    0 14px 34px -10px rgba(14, 24, 44, 0.26),
+    0 0 0 1px rgba(23, 34, 53, 0.08),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.94),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.28);
+  --well-shadow:
+    inset 0 2px 4px rgba(23, 34, 53, 0.12),
+    0 1px 0 rgba(255, 255, 255, 0.85);
+
+  --text-primary: #121c33;
+  --text-secondary: #2e4347;
+  --text-muted: #55686b;
+  --input-bg: rgba(255, 255, 255, 0.72);
+}
+
+@layer base {
+  html,
+  body,
+  #app {
+    height: 100%;
+    overflow: hidden;
+    color: var(--text-primary);
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    text-rendering: optimizeLegibility;
+  }
+}
+
+/* Full-bleed Customizable Artwork Wallpaper */
+.iris-wallpaper {
+  position: relative;
+  background-color: #ebe4d4;
+  background-size: cover;
+  background-position: center;
+  transition: background-image 0.35s ease;
+}
+
+.iris-wallpaper::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-color: var(--wallpaper-veil);
+  pointer-events: none;
+  z-index: 1;
+  transition: background-color 0.45s ease;
+}
+
+.iris-video-layer {
+  position: fixed !important;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  z-index: 0 !important;
+}
+
+/* Typography */
+.glass-title {
+  font-family: theme('fontFamily.display');
+  letter-spacing: -0.022em;
+  color: var(--text-primary);
+  text-shadow: var(--glass-text-halo);
+  @apply font-semibold;
+}
+
+.glass-text {
+  text-shadow: var(--glass-text-halo);
+}
+
+.glass-kicker {
+  letter-spacing: 0.10em;
+  color: var(--text-muted);
+  @apply text-[10px] font-semibold uppercase;
+}
+
+/* Integrated Titlebar */
+.liquid-titlebar {
+  background-color: var(--glass-titlebar);
+  border-bottom: 1px solid var(--glass-border);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.65);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  transition: background-color 0.55s ease, border-color 0.55s ease;
+}
+
+/* Base Card Surface */
+.card {
+  background-color: var(--glass-bg);
+  border: 1.25px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  transition: background-color 0.55s ease, border-color 0.55s ease, box-shadow 0.25s ease, transform 0.15s ease;
+  @apply rounded-2xl;
+}
+
+/* ── MODE 2: Pure Water-Like Optical Refractive Liquid Glass (macOS Fresnel Lens) ── */
+html[data-ui-style='clear'] .card {
+  border: 1.5px solid rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(var(--glass-blur)) saturate(215%) contrast(1.06) brightness(1.06);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(215%) contrast(1.06) brightness(1.06);
+  box-shadow:
+    /* Outer floating caustic depth */
+    0 18px 40px -12px rgba(10, 20, 42, 0.26),
+    0 1px 0 0.5px rgba(255, 255, 255, 0.45),
+    /* Top bright liquid meniscus specular highlight */
+    inset 0 2px 1.5px rgba(255, 255, 255, 0.96),
+    /* Left/Right curved glass optical edge refraction */
+    inset 3px 0 10px rgba(255, 255, 255, 0.40),
+    inset -3px 0 10px rgba(190, 224, 255, 0.34),
+    /* Bottom thick-lens light caustic bounce (signature Liquid Glass!) */
+    inset 0 -3px 6px rgba(255, 255, 255, 0.68),
+    inset 0 -1px 0 rgba(168, 210, 255, 0.72);
+}
+
+html[data-ui-style='clear'] .liquid-sidebar {
+  border-right: 1.5px solid rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(var(--glass-blur)) saturate(215%) contrast(1.05) brightness(1.05);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(215%) contrast(1.05) brightness(1.05);
+  box-shadow:
+    10px 0 32px -12px rgba(10, 20, 42, 0.24),
+    inset -2px 0 6px rgba(255, 255, 255, 0.62),
+    inset 0 2px 2px rgba(255, 255, 255, 0.85);
+}
+
+html[data-ui-style='clear'] .card-subtle {
+  border: 1px solid rgba(255, 255, 255, 0.62);
+  box-shadow:
+    inset 0 1.5px 4px rgba(16, 28, 48, 0.14),
+    inset 0 -1.5px 3px rgba(255, 255, 255, 0.52),
+    0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+/* ── MODE 1: Bold Fixed-Richness Pigmented Tinted Glass ── */
+html[data-ui-style='tinted'] .card {
+  border: 1.5px solid var(--glass-border);
+  box-shadow:
+    0 14px 32px -10px rgba(16, 26, 48, 0.28),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.75),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.08);
+}
+
+/* ── MODE 3: Material Design 3 (Material You — Clean Tonal Solid Surfaces, Zero Blur) ── */
+html[data-ui-style='md3'] .card {
+  background-color: var(--md-surface);
+  border: 1px solid var(--md-outline);
+  border-radius: 24px;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.08),
+    0 4px 12px rgba(0, 0, 0, 0.05);
+}
+
+html[data-ui-style='md3'] .liquid-sidebar {
+  background-color: var(--md-surface-container);
+  border-right: 1px solid var(--md-outline);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+}
+
+html[data-ui-style='md3'] .liquid-titlebar {
+  background-color: var(--md-surface-container);
+  border-bottom: 1px solid var(--md-outline);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+}
+
+html[data-ui-style='md3'] .card-subtle {
+  background-color: var(--md-surface-high);
+  border: 1px solid transparent;
+  border-radius: 16px;
+  box-shadow: none;
+}
+
+html[data-ui-style='md3'] .btn-primary {
+  border-radius: 9999px;
+  border: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+html[data-ui-style='md3'] .btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+  box-shadow: none;
+}
+
+html[data-ui-style='md3'] .btn-secondary {
+  background-color: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border: none;
+  border-radius: 9999px;
+  box-shadow: none;
+}
+
+html[data-ui-style='md3'] .btn-secondary:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+html[data-ui-style='md3'] .btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+  box-shadow: none;
+}
+
+html[data-ui-style='md3'] .btn-launch {
+  border-radius: 20px;
+  border: none;
+  box-shadow:
+    0 4px 12px rgba(0, 0, 0, 0.20),
+    0 1px 3px rgba(0, 0, 0, 0.14);
+}
+
+html[data-ui-style='md3'] .btn-launch:active:not(:disabled) {
+  transform: scale(0.98);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+
+html[data-ui-style='md3'] .btn-stop {
+  border-radius: 20px;
+  border: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.20);
+}
+
+html[data-ui-style='md3'] .mc-slot {
+  background-color: var(--md-surface-high);
+  border: 1px solid var(--md-outline);
+  box-shadow: none;
+  border-radius: 14px;
+}
+
+html[data-ui-style='md3'] .relief-surface::after {
+  display: none;
+}
+
+/* Dedicated GPU-backed vertical scroll container to prevent WebView2/Chromium stale bottom clip on dynamic UI updates */
+.scroll-stage {
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  transform: translateZ(0);
+}
+
+/* Embossed Bas-Relief Layer carved from background (applied safely without clipping card height!) */
+.relief-surface {
+  position: relative;
+}
+
+.relief-surface::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: var(--bg-relief-texture);
+  background-size: cover;
+  background-position: center;
+  opacity: var(--relief-opacity);
+  mix-blend-mode: soft-light;
+  pointer-events: none;
+  border-radius: inherit;
+  z-index: 0;
+}
+
+.relief-surface > :not(.fixed):not(.absolute) {
+  position: relative;
+  z-index: 1;
+}
+
+.liquid-sidebar {
+  background-color: var(--glass-sidebar);
+  border-right: 1.25px solid var(--glass-border);
+  box-shadow:
+    6px 0 26px -12px rgba(20, 32, 50, 0.22),
+    inset -1px 0 0 rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  transition: background-color 0.55s ease, border-color 0.55s ease;
+}
+
+.card-subtle {
+  background-color: var(--glass-well);
+  border: 1px solid var(--glass-border-outer);
+  box-shadow: var(--well-shadow);
+  @apply rounded-xl;
+}
+
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.text-muted {
+  color: var(--text-secondary);
+}
+
+.text-faint {
+  color: var(--text-muted);
+}
+
+/* Dynamic Pigment Utility Classes */
+.pigment-text {
+  color: var(--pigment-primary);
+}
+
+.pigment-pill {
+  background-color: var(--pigment-primary-soft);
+  color: var(--pigment-primary);
+}
+
+.pigment-pill-active {
+  background-color: var(--pigment-primary);
+  color: var(--on-primary);
+}
+
+.pigment-secondary-text {
+  color: var(--pigment-secondary);
+}
+
+.pigment-secondary-pill {
+  background-color: var(--pigment-secondary-soft);
+  color: var(--pigment-secondary);
+}
+
+.pigment-accent-text {
+  color: var(--pigment-accent);
+}
+
+.pigment-accent-pill {
+  background-color: var(--pigment-accent-soft);
+  color: var(--pigment-accent);
+}
+
+.pigment-fourth-text {
+  color: var(--pigment-fourth);
+}
+
+.pigment-fourth-pill {
+  background-color: var(--pigment-fourth-soft);
+  color: var(--pigment-fourth);
+}
+
+/* Authentic Minecraft Inventory Slot Frame */
+.mc-slot {
+  background-color: rgba(218, 212, 198, 0.86);
+  border-top: 2px solid rgba(35, 48, 52, 0.38);
+  border-left: 2px solid rgba(35, 48, 52, 0.34);
+  border-right: 2px solid rgba(255, 255, 255, 0.90);
+  border-bottom: 2px solid rgba(255, 255, 255, 0.94);
+  box-shadow: inset 0 2px 4px rgba(20, 32, 48, 0.14);
+  @apply rounded-xl p-1;
+}
+
+/* Minecraft Segmented XP / Memory / Download Bar */
+.mc-xp-track {
+  position: relative;
+  height: 10px;
+  border-radius: 6px;
+  background-color: rgba(214, 208, 194, 0.86);
+  border: 1px solid rgba(23, 34, 53, 0.22);
+  box-shadow:
+    inset 0 2px 3px rgba(20, 32, 48, 0.18),
+    0 1px 0 rgba(255, 255, 255, 0.86);
+  overflow: hidden;
+}
+
+.mc-xp-track::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0px,
+    transparent 16px,
+    rgba(23, 34, 53, 0.14) 16px,
+    rgba(23, 34, 53, 0.14) 17.5px
+  );
+  pointer-events: none;
+}
+
+.mc-xp-fill {
+  height: 100%;
+  background-color: var(--pigment-secondary);
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.42);
+  transition: width 0.2s ease;
+}
+
+.mc-xp-fill-iris {
+  height: 100%;
+  background-color: var(--pigment-primary);
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.42);
+  transition: width 0.18s ease;
+}
+
+/* Iconic HMCL + Bas-Relief 3D Launch Button */
+.btn-launch {
+  background-color: var(--pigment-primary);
+  color: var(--on-primary);
+  border: 1px solid var(--pigment-primary-deep);
+  box-shadow:
+    0 4px 0 var(--pigment-primary-deep),
+    0 10px 24px -8px rgba(20, 32, 56, 0.44),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.42);
+  transition: background-color 0.5s ease, border-color 0.5s ease, box-shadow 0.12s ease, transform 0.1s ease;
+  @apply inline-flex items-center justify-center gap-3 rounded-2xl disabled:cursor-not-allowed disabled:opacity-55;
+}
+
+.btn-launch:hover:not(:disabled) {
+  background-color: var(--pigment-primary-hover);
+}
+
+.btn-launch:active:not(:disabled) {
+  transform: translateY(2.5px);
+  box-shadow:
+    0 1.5px 0 var(--pigment-primary-deep),
+    inset 0 1px 0 rgba(255, 255, 255, 0.30);
+}
+
+.btn-stop {
+  background-color: var(--pigment-fourth);
+  color: #fcfaf5;
+  border: 1px solid rgba(0, 0, 0, 0.28);
+  box-shadow:
+    0 4px 0 rgba(0, 0, 0, 0.34),
+    0 10px 22px -8px rgba(48, 20, 14, 0.42),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.36);
+  @apply inline-flex items-center justify-center gap-3 rounded-2xl transition-all duration-100 hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-55;
+}
+
+.btn-stop:active:not(:disabled) {
+  transform: translateY(2.5px);
+  box-shadow:
+    0 1.5px 0 rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.btn-primary {
+  background-color: var(--pigment-primary);
+  color: var(--on-primary);
+  border: 1px solid var(--pigment-primary-deep);
+  box-shadow:
+    0 3px 0 var(--pigment-primary-deep),
+    0 6px 14px -6px rgba(20, 32, 56, 0.38),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.38);
+  transition: background-color 0.5s ease, border-color 0.5s ease, box-shadow 0.12s ease, transform 0.1s ease;
+  @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: var(--pigment-primary-hover);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    0 1px 0 var(--pigment-primary-deep),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.btn-secondary {
+  background-color: var(--glass-bg-strong);
+  border: 1px solid var(--glass-border-outer);
+  color: var(--text-primary);
+  box-shadow:
+    0 2.5px 0 rgba(23, 34, 53, 0.14),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96);
+  @apply inline-flex items-center justify-center gap-2 rounded-xl px-3.5 py-1.5 text-sm font-medium transition-all duration-100 hover:bg-white disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+.btn-secondary:active:not(:disabled) {
+  transform: translateY(1.5px);
+  box-shadow:
+    0 1px 0 rgba(23, 34, 53, 0.14),
+    inset 0 1px 2px rgba(23, 34, 53, 0.08);
+}
+
+.btn-danger {
+  background-color: rgba(185, 87, 59, 0.12);
+  border: 1px solid rgba(185, 87, 59, 0.38);
+  box-shadow:
+    0 2px 0 rgba(115, 48, 28, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  @apply inline-flex items-center justify-center gap-2 rounded-xl px-3.5 py-1.5 text-sm font-medium text-clay-600 transition-all duration-100 hover:bg-clay-500/20 active:translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+.input-base {
+  background-color: var(--input-bg);
+  border: 1px solid var(--glass-border-outer);
+  color: var(--text-primary);
+  box-shadow: var(--well-shadow);
+  @apply w-full rounded-xl px-3 py-2 text-sm outline-none transition placeholder:text-[color:var(--text-muted)] focus:border-[color:var(--pigment-primary)] focus:ring-2 focus:ring-iris-500/20;
+}
+
+input[type='range'].iris-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 10px;
+  border-radius: 6px;
+  background-color: rgba(23, 34, 53, 0.14);
+  border: 1px solid rgba(23, 34, 53, 0.22);
+  box-shadow:
+    inset 0 2px 3px rgba(20, 32, 48, 0.18),
+    0 1px 0 rgba(255, 255, 255, 0.85);
+  outline: none;
+}
+
+input[type='range'].iris-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 7px;
+  background-color: #fcfaf5;
+  border: 2.5px solid var(--pigment-primary);
+  box-shadow:
+    0 3px 0 var(--pigment-primary-deep),
+    0 4px 10px rgba(20, 32, 50, 0.24),
+    inset 0 1px 0 #ffffff;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+input[type='range'].iris-range::-webkit-slider-thumb:hover {
+  transform: scale(1.08);
+}
+
+.mc-switch {
+  box-shadow:
+    inset 0 2px 4px rgba(20, 32, 48, 0.26),
+    0 1px 0 rgba(255, 255, 255, 0.88);
+}
+
+.mc-switch-knob {
+  background-color: #fcfaf5;
+  box-shadow:
+    0 2px 4px rgba(20, 32, 48, 0.28),
+    inset 0 1px 0 #ffffff;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: rgba(23, 34, 53, 0.24);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--pigment-primary);
+}

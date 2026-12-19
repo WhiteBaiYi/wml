@@ -385,8 +385,14 @@ pub fn probe_java(path: &Path) -> Result<JavaRuntime> {
         });
     }
 
-    let output = Command::new(path)
-        .arg("-version")
+    let mut cmd = Command::new(path);
+    cmd.arg("-version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .output()
         .map_err(|e| WmlError::InvalidJava {
             path: path.to_path_buf(),

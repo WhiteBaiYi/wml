@@ -227,11 +227,17 @@ pub async fn search_content_packs_page(
     let limit_str = eff_limit.to_string();
     let offset_str = offset.to_string();
     let url = format!("{MODRINTH_API_BASE}/search");
+    let index = if query.trim().is_empty() {
+        "downloads"
+    } else {
+        "relevance"
+    };
     let resp: ModrinthSearchResponseLite = downloader
         .get_json_query(
             &url,
             &[
                 ("query", query),
+                ("index", index),
                 ("limit", limit_str.as_str()),
                 ("offset", offset_str.as_str()),
                 ("facets", facets_json.as_str()),

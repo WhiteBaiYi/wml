@@ -150,6 +150,14 @@ impl StoragePaths {
         self.data_dir.join("runtimes")
     }
 
+    pub fn skins_dir(&self) -> PathBuf {
+        self.data_dir.join("skins")
+    }
+
+    pub fn skins_index_file(&self) -> PathBuf {
+        self.skins_dir().join("skins.json")
+    }
+
     pub fn accounts_index_file(&self) -> PathBuf {
         self.secrets_dir.join("accounts.json")
     }
