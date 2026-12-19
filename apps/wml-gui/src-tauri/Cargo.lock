@@ -6120,7 +6120,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wml-core"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -6151,7 +6151,7 @@ dependencies = [
 
 [[package]]
 name = "wml-gui"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
