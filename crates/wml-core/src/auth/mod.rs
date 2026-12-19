@@ -1,3 +1,4 @@
+pub mod skins;
 pub mod store;
 
 use std::time::Duration;
@@ -11,6 +12,13 @@ use tracing::{debug, info};
 use crate::error::{Result, WmlError};
 use crate::events::{CoreEvent, EventSink};
 
+pub use skins::{
+    fetch_public_skin_profile_by_uuid, fetch_skin_profile, fetch_texture_data_url,
+    hide_active_cape, import_wardrobe_skin, import_wardrobe_skin_bytes, list_wardrobe_skins,
+    remove_wardrobe_skin, reset_skin, set_active_cape, upload_skin_bytes, upload_skin_file,
+    validate_skin_png_bytes, wardrobe_skin_data_url, MinecraftSkinProfile, RemoteCapeInfo,
+    RemoteSkinInfo, SkinVariant, SkinWardrobe, WardrobeSkinEntry,
+};
 pub use store::{AccountStore, AccountSummary, CredentialBackend, SaveAccountOutcome};
 
 const DEVICE_CODE_URL: &str =

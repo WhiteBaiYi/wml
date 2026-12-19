@@ -19,4 +19,4 @@ pub use native_libs::{
     resolve_native_libs, InstanceNativeLibsConfig, NativeLibMode, NativeLibOverride,
     NativeLibsConfig, ResolvedNativeLibs,
 };
-pub use runner::{run_minecraft, RunOptions, RunOutcome};
+pub use runner::{run_minecraft, run_minecraft_with_stop, RunOptions, RunOutcome};

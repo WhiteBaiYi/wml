@@ -40,6 +40,15 @@ pub struct RunOutcome {
 /// Always captures game stdout/stderr to session files, optionally streaming live to terminal
 /// when `with_log` is enabled, and creates a compressed error bundle on crash / non-zero exit.
 pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
+    run_minecraft_with_stop(opts, None).await
+}
+
+/// Same as [`run_minecraft`], accepting an optional oneshot stop signal so desktop frontends
+/// can cleanly terminate a running Minecraft process without producing a false crash bundle.
+pub async fn run_minecraft_with_stop(
+    opts: &RunOptions<'_>,
+    mut stop_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<RunOutcome> {
     fs::create_dir_all(&opts.plan.working_dir)
         .map_err(|e| WmlError::io_path(&opts.plan.working_dir, e))?;
 
@@ -86,11 +95,16 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
         ]),
     );
 
-    let mut child = Command::new(&opts.java.path)
-        .args(&full_args)
+    let mut cmd = Command::new(&opts.java.path);
+    cmd.args(&full_args)
         .current_dir(&opts.plan.working_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| {
             WmlError::Launch(format!(
@@ -119,14 +133,24 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
         }
     });
 
+    let mut stopped_by_user = false;
     let status = {
-        let wait_fut = child.wait();
-        tokio::pin!(wait_fut);
         let mut exit_status = None;
         loop {
             tokio::select! {
-                res = &mut wait_fut, if exit_status.is_none() => {
+                res = child.wait(), if exit_status.is_none() => {
                     exit_status = Some(res.map_err(|e| WmlError::Launch(format!("failed waiting for Minecraft process: {e}")))?);
+                }
+                _ = async {
+                    if let Some(rx_stop) = stop_rx.as_mut() {
+                        let _ = rx_stop.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if !stopped_by_user && exit_status.is_none() => {
+                    stopped_by_user = true;
+                    info!(instance = %opts.instance.name, "stop requested by user; terminating Minecraft process");
+                    let _ = child.start_kill();
                 }
                 maybe_line = rx.recv() => {
                     match maybe_line {
@@ -147,7 +171,8 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
         }
         match exit_status {
             Some(s) => s,
-            None => wait_fut
+            None => child
+                .wait()
                 .await
                 .map_err(|e| WmlError::Launch(format!("failed waiting for Minecraft process: {e}")))?,
         }
@@ -160,7 +185,7 @@ pub async fn run_minecraft(opts: &RunOptions<'_>) -> Result<RunOutcome> {
     }
 
     let exit_code = status.code().unwrap_or(-1);
-    if !status.success() {
+    if !status.success() && !stopped_by_user {
         error!(
             instance = %opts.instance.name,
             exit_code,
