@@ -69,7 +69,7 @@ wml lg ex                                         # 导出脱敏诊断日志 .zi
 
 ---
 
-## 2 大类 × 6 模块命令速查
+## 命令速查
 
 ### 游戏管理 / Game
 | 模块 | 简写 | 子命令与简写 |
@@ -89,4 +89,5 @@ wml lg ex                                         # 导出脱敏诊断日志 .zi
 
 ## 开源协议
 
-本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源许可协议。GitHub Releases 提供 Windows、Linux、macOS（`x86_64` / `aarch64`）全平台 `.zip` 压缩包（含可执行文件与 `LICENSE`）；macOS 构建由 GitHub Actions 自动编译，尚未在 macOS 实机验证，欢迎反馈。
+本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源许可协议。
+macOS 构建由 GitHub Actions 自动编译，尚未在 macOS 实机验证，欢迎反馈。
