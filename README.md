@@ -10,35 +10,9 @@
 >
 > *NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.*
 >
-> **正版认证与所有权校验合规声明 / Authentication & Ownership Compliance**：WML 严格遵守 Mojang EULA 与使用指南。启动游戏前必须通过官方 Microsoft OAuth2 + Xbox Live + XSTS 完成登录，并强制通过 `/entitlements/mcstore` 与 `/minecraft/profile` 校验正版游戏所有权（详见 [`crates/wml-core/src/auth/mod.rs`](crates/wml-core/src/auth/mod.rs) 与 [`crates/wml-core/src/launch/args.rs`](crates/wml-core/src/launch/args.rs)）。本项目**不提供任何离线模式或绕过认证/所有权校验的功能**。
 
 ---
 
-## 核心特性（v0.5.0）
-
-- **2 大类 × 6 模块极简 CLI 与全站统一简写宪法**：
-  - 彻底移除历史冗余与套娃命令，顶层精简为 **游戏管理（`inst`）** 与 **启动器管理（`auth` / `cfg` / `java` / `log` / `tools`）** 共 6 大模块，并保留直接输入 `wml [目标]` 一键启动的快捷入口。
-  - **严格无短横线动作、全站统一简写**：所有模块与子操作均提供一致简写（`list→ls`、`info→in`、`add→a`、`run→r`、`set→s`、`use→u`、`update→up`、`remove→rm`、`search→q`、`export→ex`、`clean→cl`、`enable→on`、`disable→off`、`alias→al`）。
-- **`wml-core` 统一结构化协议与 `wml-cli` 人类可读渲染解耦**：
-  - `wml-core` 彻底剥离 `i18n` 与终端排版，统一输出强类型 `CoreResponse<T>` / `CoreEvent` / `CoreError` 协议；`wml-cli` 负责中英双语多彩终端渲染，`--json` 直接零转换序列化输出。
-- **实例全生命周期 + 实例内容一站式管理（`wml inst` / `wml i`）**：
-  - 实例操作：`run (r)`、`add (a)`（同时支持原版/加载器安装与本地 `.mrpack`/`.zip`/`.tar.gz`/`.7z` 整合包导入）、`list (ls)`、`info (in)`、`use (u)`、`set (s)`（Java、内存、JVM、窗口、隔离、系统/自定义 LWJGL & OpenAL、Quick Play）、`update (up)`（加载器安全升级与失败回滚）、`remove (rm)`、`search (q)`（远端原版与加载器版本原地翻页检索）、`alias (al)`，以及 **标准 Modrinth `.mrpack` 导出（`export / ex`）**。
-  - 实例内容（默认作用于默认实例，均支持 `-t, --target <实例|ID|别名|default|latest>`）：
-    - `mod (m)`：Modrinth 原地翻页搜索、批量安装多 Mod 与依赖状态汇报、SHA-512 识别、检查/更新、启停、删除，以及 CurseForge 受限 Mod 交互式引导与下载目录自动监听归位（`fix / fx`）。
-    - `world (w)`：读取 `level.dat` NBT 详情、压缩导出 `.zip` 备份、安全删除。
-    - `server (sv)`：纯 Rust 读写 `servers.dat` NBT（支持 `--textures prompt|enabled|disabled`）。
-    - `resourcepack (rp)` / `shader (sh)`：本地 `.zip`/目录与 Modrinth 搜索、批量安装、启停、删除。
-- **开箱即用的正版认证、CurseForge 整合包自动下载与环境诊断**：
-  - 官方 Release 编译期通过 `WML_MSA_CLIENT_ID` 与 `WML_CURSEFORGE_API_KEY` 注入凭据，开箱支持 `wml a li` 正版登录与 CurseForge `.zip` 整合包全自动批量下载；从源码自编译或 Fork 可按 **环境变量 ＞ `config.toml` ＞ 编译期注入** 自行传入。
-  - 账号令牌优先存入系统凭据库，无钥匙串时自动降级为 ChaCha20-Poly1305 AEAD 加密文件存储（独立隔离于 OS 用户私有 `secrets` 目录，绝不明文落盘）。
-  - 新增 `wml tools banner (t b)` ASCII 徽标与 `wml tools doctor (t doc)` 一键环境健康诊断。
-- **高可靠流式下载引擎与多行原地刷新进度面板**：
-  - 元数据请求与大文件流式下载分离超时策略（大文件仅启用连接超时 `connect_timeout_secs` 与流式空闲读取超时 `read_timeout_secs`，不再因总时长误杀慢速大文件），内置指数退避重试、`Range` 断点续传与失败项末尾低并发补下轮次。
-  - 终端交互模式下采用 `MultiProgress` 固定槽位多行原地刷新面板（顶部总进度 + 滑动窗口速率 + 字节级 ETA，下方 `progress_slots` 行活跃文件原地顶替），进度期间隔离 `stderr` 警告日志防粘连，批次结束后清爽收起并完整保留全部失败明细。
-  - 支持在 `config.toml` 配置 `max_concurrent_downloads`、`connect_timeout_secs`、`read_timeout_secs`、`download_retries`、`progress_slots`，或在安装/更新命令通过 `--concurrency <N>`、`--timeout <SECS>` 临时覆盖。
-- **纯 Rust 零系统依赖 & 官方下载源**：零 OpenSSL / C `libdbus` 依赖，原子写入，`toml_edit` 保注释回写，默认 `java.auto_download = false` 本机 Java 优先。
-
----
 
 ## 安装与编译
 
@@ -50,11 +24,6 @@
 
 ```bash
 WML_MSA_CLIENT_ID="你的-client-id" WML_CURSEFORGE_API_KEY="你的-cf-api-key" cargo build --release --package wml-cli --bin wml
-```
-
-编译产物位于 `target/release/wml`（Windows 为 `target\release\wml.exe`）。
-
----
 
 ## 快速上手
 
