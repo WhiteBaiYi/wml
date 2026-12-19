@@ -24,6 +24,9 @@
 
 ```bash
 WML_MSA_CLIENT_ID="你的-client-id" WML_CURSEFORGE_API_KEY="你的-cf-api-key" cargo build --release --package wml-cli --bin wml
+```
+
+---
 
 ## 快速上手
 

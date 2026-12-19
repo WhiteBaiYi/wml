@@ -157,10 +157,10 @@ fn streamlined_root_inst_and_run_help_match_v050_2x6_design() {
     assert!(run_out.contains("--dry-run"));
     assert!(run_out.contains("--with-log"));
 
-    // 5. Version flag prints 0.5.0
+    // 5. Version flag prints current crate version
     let ver = Command::new(wml_bin()).arg("-V").output().expect("-V");
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("0.5.0"));
+    assert!(String::from_utf8_lossy(&ver.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn tools_banner_doctor_cfg_java_and_log_shorthands_return_unified_core_response(
     assert_eq!(bj["module"], "tools");
     assert_eq!(bj["action"], "banner");
     assert_eq!(bj["ok"], true);
-    assert_eq!(bj["data"]["version"], "0.5.0");
+    assert_eq!(bj["data"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(bj["data"]["ascii_art"].as_array().unwrap().len() >= 5);
 
     // 2. `wml t doc --json` (tools doctor)
