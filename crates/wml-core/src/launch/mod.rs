@@ -4,7 +4,10 @@ pub mod java_runtime;
 pub mod native_libs;
 pub mod runner;
 
-pub use args::{build_launch_plan, BuildLaunchOptions, LaunchPlan};
+pub use args::{
+    apply_graphics_backend_to_options_txt, build_launch_plan, is_mc_version_at_least_26_4,
+    BuildLaunchOptions, LaunchPlan,
+};
 pub use java::{
     discover_all_javas, lookup_local_or_managed_java, probe_java, resolve_java, resolve_java_smart,
     DiscoveredJava, JavaResolveRequest, JavaRuntime, JavaSource, LocalJavaLookup,
@@ -19,4 +22,7 @@ pub use native_libs::{
     resolve_native_libs, InstanceNativeLibsConfig, NativeLibMode, NativeLibOverride,
     NativeLibsConfig, ResolvedNativeLibs,
 };
-pub use runner::{run_minecraft, run_minecraft_with_stop, RunOptions, RunOutcome};
+pub use runner::{
+    force_kill_process_tree, run_minecraft, run_minecraft_with_stop,
+    run_minecraft_with_stop_and_pid, RunOptions, RunOutcome,
+};

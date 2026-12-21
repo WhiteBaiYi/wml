@@ -805,6 +805,7 @@ fn handle_inst_set(
             .transpose()?,
         extra_jvm_args: jvm_args.as_deref().map(parse_inheritable_args),
         isolated: isolate,
+        game_dir: None,
         window_width: width
             .as_deref()
             .map(|v| parse_inheritable_u32("window_width", v))
@@ -819,6 +820,7 @@ fn handle_inst_set(
             .transpose()?,
         native_libs,
         quick_play,
+        ..Default::default()
     };
 
     if patch.java_selection.is_none()

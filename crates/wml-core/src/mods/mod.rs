@@ -165,6 +165,8 @@ pub struct ModSearchResult {
     pub downloads: u64,
     #[serde(default)]
     pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +245,8 @@ struct ModrinthSearchHit {
     downloads: u64,
     #[serde(default)]
     categories: Vec<String>,
+    #[serde(default)]
+    icon_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -557,6 +561,7 @@ pub async fn search_modrinth_mods_page(
             description: h.description,
             downloads: h.downloads,
             categories: h.categories,
+            icon_url: h.icon_url.filter(|u| !u.trim().is_empty()),
         })
         .collect();
     let total_hits = resp.total_hits.max(offset + hits.len());

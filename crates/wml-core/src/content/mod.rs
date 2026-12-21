@@ -132,6 +132,8 @@ struct ModrinthSearchHitLite {
     downloads: u64,
     #[serde(default)]
     categories: Vec<String>,
+    #[serde(default)]
+    icon_url: Option<String>,
 }
 
 /// Lists all resource packs or shader packs in `<game_dir>/{resourcepacks,shaderpacks}/`.
@@ -255,6 +257,7 @@ pub async fn search_content_packs_page(
             description: h.description,
             downloads: h.downloads,
             categories: h.categories,
+            icon_url: h.icon_url.filter(|u| !u.trim().is_empty()),
         })
         .collect();
     let total_hits = resp.total_hits.max(offset + hits.len());

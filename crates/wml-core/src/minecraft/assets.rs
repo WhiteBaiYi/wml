@@ -39,6 +39,31 @@ pub async fn ensure_assets(
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
 ) -> Result<AssetIndexDocument> {
+    ensure_assets_inner(version, paths, game_dir, downloader, mirror, sink, false).await
+}
+
+/// Fast launch-time asset verification: only downloads missing or size-mismatched asset objects
+/// and skips emitting batch download progress when all objects are already present locally.
+pub async fn ensure_assets_fast(
+    version: &VersionMetadata,
+    paths: &StoragePaths,
+    game_dir: &Path,
+    downloader: &Downloader,
+    mirror: &MirrorConfig,
+    sink: &dyn EventSink,
+) -> Result<AssetIndexDocument> {
+    ensure_assets_inner(version, paths, game_dir, downloader, mirror, sink, true).await
+}
+
+async fn ensure_assets_inner(
+    version: &VersionMetadata,
+    paths: &StoragePaths,
+    game_dir: &Path,
+    downloader: &Downloader,
+    mirror: &MirrorConfig,
+    sink: &dyn EventSink,
+    fast_launch_check: bool,
+) -> Result<AssetIndexDocument> {
     let Some(asset_index) = &version.asset_index else {
         sink.notice_info("assets_not_required", Default::default());
         return Ok(AssetIndexDocument {
@@ -58,15 +83,21 @@ pub async fn ensure_assets(
         urls.push(asset_index.url.clone());
     }
 
-    downloader
-        .download_file(&DownloadTask {
-            urls,
-            dest: index_path.clone(),
-            checksum: Some(Checksum::Sha1(asset_index.sha1.clone())),
-            label: format!("asset-index:{}", asset_index.id),
-            expected_size: (asset_index.size > 0).then_some(asset_index.size),
-        })
-        .await?;
+    if !(fast_launch_check
+        && index_path.is_file()
+        && (asset_index.size == 0
+            || fs::metadata(&index_path).map(|m| m.len()).unwrap_or(0) == asset_index.size))
+    {
+        downloader
+            .download_file(&DownloadTask {
+                urls,
+                dest: index_path.clone(),
+                checksum: Some(Checksum::Sha1(asset_index.sha1.clone())),
+                label: format!("asset-index:{}", asset_index.id),
+                expected_size: (asset_index.size > 0).then_some(asset_index.size),
+            })
+            .await?;
+    }
 
     let content =
         fs::read_to_string(&index_path).map_err(|e| WmlError::io_path(&index_path, e))?;
@@ -83,6 +114,13 @@ pub async fn ensure_assets(
         }
         let prefix = &obj.hash[0..2];
         let dest = objects_dir.join(prefix).join(&obj.hash);
+        if fast_launch_check && dest.is_file() {
+            let size_ok = obj.size == 0
+                || fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == obj.size;
+            if size_ok {
+                continue;
+            }
+        }
         let primary = mirror.asset_object_url(&obj.hash);
         let official = format!(
             "https://resources.download.minecraft.net/{prefix}/{}",
@@ -101,8 +139,12 @@ pub async fn ensure_assets(
         });
     }
 
-    info!(count = tasks.len(), index = %asset_index.id, "ensuring Minecraft assets");
-    let _stats = downloader.download_many("download_assets", tasks, sink).await?;
+    if !tasks.is_empty() {
+        info!(count = tasks.len(), index = %asset_index.id, "ensuring Minecraft assets");
+        let _stats = downloader.download_many("download_assets", tasks, sink).await?;
+    } else {
+        info!(index = %asset_index.id, total = seen_hashes.len(), "all Minecraft assets verified locally");
+    }
 
     if doc.r#virtual || asset_index.id == "legacy" {
         let virtual_root = paths.asset_virtual_dir().join(&asset_index.id);

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table, Value};
@@ -138,11 +138,47 @@ pub struct InstanceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fullscreen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullscreen_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullscreen_height: Option<u32>,
+    /// Official Minecraft 26.4+ graphics backend: `"default"`, `"vulkan"`, or `"opengl"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics_backend: Option<String>,
+    /// Official Minecraft 26.4+ `--vulkanValidation` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vulkan_validation: Option<bool>,
+    /// Official Minecraft 26.4+ `--renderDebugLabels` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_debug_labels: Option<bool>,
+    /// Official Minecraft `--demo` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demo: Option<bool>,
+    /// Official Minecraft `--disableMultiplayer` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_multiplayer: Option<bool>,
+    /// Official Minecraft `--disableChat` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_chat: Option<bool>,
+    /// Official Minecraft `--jfrProfile` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jfr_profile: Option<bool>,
+    /// Official Minecraft SOCKS proxy `--proxyHost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_host: Option<String>,
+    /// Official Minecraft SOCKS proxy `--proxyPort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    /// Optional extra arguments passed directly to the Minecraft client (`Main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_game_args: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "InstanceNativeLibsConfig::is_empty")]
     pub native_libs: InstanceNativeLibsConfig,
     #[serde(default, skip_serializing_if = "QuickPlayConfig::is_empty")]
@@ -158,9 +194,22 @@ impl Default for InstanceConfig {
             min_memory_mb: None,
             extra_jvm_args: None,
             isolated: None,
+            game_dir: None,
             window_width: None,
             window_height: None,
             fullscreen: None,
+            fullscreen_width: None,
+            fullscreen_height: None,
+            graphics_backend: None,
+            vulkan_validation: None,
+            render_debug_labels: None,
+            demo: None,
+            disable_multiplayer: None,
+            disable_chat: None,
+            jfr_profile: None,
+            proxy_host: None,
+            proxy_port: None,
+            extra_game_args: None,
             native_libs: InstanceNativeLibsConfig::default(),
             quick_play: QuickPlayConfig::default(),
         }
@@ -195,9 +244,22 @@ pub struct InstanceConfigPatch {
     pub min_memory_mb: Option<Option<u32>>,
     pub extra_jvm_args: Option<Option<Vec<String>>>,
     pub isolated: Option<bool>,
+    pub game_dir: Option<Option<PathBuf>>,
     pub window_width: Option<Option<u32>>,
     pub window_height: Option<Option<u32>>,
     pub fullscreen: Option<Option<bool>>,
+    pub fullscreen_width: Option<Option<u32>>,
+    pub fullscreen_height: Option<Option<u32>>,
+    pub graphics_backend: Option<Option<String>>,
+    pub vulkan_validation: Option<Option<bool>>,
+    pub render_debug_labels: Option<Option<bool>>,
+    pub demo: Option<Option<bool>>,
+    pub disable_multiplayer: Option<Option<bool>>,
+    pub disable_chat: Option<Option<bool>>,
+    pub jfr_profile: Option<Option<bool>>,
+    pub proxy_host: Option<Option<String>>,
+    pub proxy_port: Option<Option<u16>>,
+    pub extra_game_args: Option<Option<Vec<String>>>,
     pub native_libs: Option<NativeLibsPatch>,
     pub quick_play: Option<QuickPlayPatch>,
 }
@@ -228,9 +290,22 @@ impl InstanceConfig {
             min_memory_mb: None,
             extra_jvm_args: None,
             isolated: Some(isolated),
+            game_dir: None,
             window_width: None,
             window_height: None,
             fullscreen: None,
+            fullscreen_width: None,
+            fullscreen_height: None,
+            graphics_backend: None,
+            vulkan_validation: None,
+            render_debug_labels: None,
+            demo: None,
+            disable_multiplayer: None,
+            disable_chat: None,
+            jfr_profile: None,
+            proxy_host: None,
+            proxy_port: None,
+            extra_game_args: None,
             native_libs: InstanceNativeLibsConfig::default(),
             quick_play: QuickPlayConfig::default(),
         }
@@ -265,9 +340,22 @@ impl InstanceConfig {
             min_memory_mb: self.min_memory_mb,
             extra_jvm_args: self.extra_jvm_args.clone(),
             isolated: self.isolated,
+            game_dir: self.game_dir.clone(),
             window_width: self.window_width,
             window_height: self.window_height,
             fullscreen: self.fullscreen,
+            fullscreen_width: self.fullscreen_width,
+            fullscreen_height: self.fullscreen_height,
+            graphics_backend: self.graphics_backend.clone(),
+            vulkan_validation: self.vulkan_validation,
+            render_debug_labels: self.render_debug_labels,
+            demo: self.demo,
+            disable_multiplayer: self.disable_multiplayer,
+            disable_chat: self.disable_chat,
+            jfr_profile: self.jfr_profile,
+            proxy_host: self.proxy_host.clone(),
+            proxy_port: self.proxy_port,
+            extra_game_args: self.extra_game_args.clone(),
             native_libs: self.native_libs.clone(),
             quick_play: self.quick_play.clone(),
         }
@@ -437,6 +525,14 @@ selection = {sel_quoted}
         if let Some(iso) = patch.isolated {
             doc["isolated"] = toml_edit::value(iso);
         }
+        if let Some(gd) = &patch.game_dir {
+            match gd {
+                Some(path) => doc["game_dir"] = toml_edit::value(path.display().to_string()),
+                None => {
+                    doc.remove("game_dir");
+                }
+            }
+        }
         if let Some(w) = patch.window_width {
             match w {
                 Some(px) => doc["window_width"] = toml_edit::value(px as i64),
@@ -458,6 +554,96 @@ selection = {sel_quoted}
                 Some(v) => doc["fullscreen"] = toml_edit::value(v),
                 None => {
                     doc.remove("fullscreen");
+                }
+            }
+        }
+        if let Some(fw) = patch.fullscreen_width {
+            match fw {
+                Some(px) => doc["fullscreen_width"] = toml_edit::value(px as i64),
+                None => {
+                    doc.remove("fullscreen_width");
+                }
+            }
+        }
+        if let Some(fh) = patch.fullscreen_height {
+            match fh {
+                Some(px) => doc["fullscreen_height"] = toml_edit::value(px as i64),
+                None => {
+                    doc.remove("fullscreen_height");
+                }
+            }
+        }
+        if let Some(gb) = &patch.graphics_backend {
+            match gb {
+                Some(v) => {
+                    let norm = v.trim().to_ascii_lowercase();
+                    match norm.as_str() {
+                        "" | "default" | "auto" | "inherit" => {
+                            doc.remove("graphics_backend");
+                        }
+                        "vulkan" | "opengl" => {
+                            doc["graphics_backend"] = toml_edit::value(norm);
+                        }
+                        other => {
+                            return Err(WmlError::Config(format!(
+                                "Unsupported graphics_backend '{other}'. Expected 'default', 'vulkan', or 'opengl'."
+                            )));
+                        }
+                    }
+                }
+                None => {
+                    doc.remove("graphics_backend");
+                }
+            }
+        }
+        for (key, opt) in [
+            ("vulkan_validation", patch.vulkan_validation),
+            ("render_debug_labels", patch.render_debug_labels),
+            ("demo", patch.demo),
+            ("disable_multiplayer", patch.disable_multiplayer),
+            ("disable_chat", patch.disable_chat),
+            ("jfr_profile", patch.jfr_profile),
+        ] {
+            if let Some(val_opt) = opt {
+                match val_opt {
+                    Some(true) => doc[key] = toml_edit::value(true),
+                    Some(false) | None => {
+                        doc.remove(key);
+                    }
+                }
+            }
+        }
+        if let Some(ph) = &patch.proxy_host {
+            match ph {
+                Some(host) if !host.trim().is_empty() => {
+                    doc["proxy_host"] = toml_edit::value(host.trim());
+                }
+                _ => {
+                    doc.remove("proxy_host");
+                }
+            }
+        }
+        if let Some(pp) = patch.proxy_port {
+            match pp {
+                Some(port) if port > 0 => {
+                    doc["proxy_port"] = toml_edit::value(port as i64);
+                }
+                _ => {
+                    doc.remove("proxy_port");
+                }
+            }
+        }
+        if let Some(game_args) = &patch.extra_game_args {
+            match game_args {
+                Some(args) if !args.is_empty() => {
+                    let mut arr = toml_edit::Array::new();
+                    for a in args {
+                        arr.push(a.as_str());
+                    }
+                    doc["extra_game_args"] = Item::Value(Value::Array(arr));
+                }
+                _ => {
+                    doc.remove("extra_game_args");
                 }
             }
         }
@@ -776,5 +962,68 @@ mod tests {
         )
         .expect("inherit libs");
         assert!(cfg4.native_libs.is_empty());
+    }
+
+    #[test]
+    fn patches_official_renderer_and_client_flags_preserving_comments() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("instance.toml");
+        let global = Config::default();
+
+        let initial = InstanceConfig::from_global_template(&global, None, true);
+        initial.save_with_comments(&path, CommentLocale::Zh).expect("save");
+
+        let cfg = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                graphics_backend: Some(Some("vulkan".into())),
+                vulkan_validation: Some(Some(true)),
+                render_debug_labels: Some(Some(true)),
+                fullscreen_width: Some(Some(1920)),
+                fullscreen_height: Some(Some(1080)),
+                demo: Some(Some(true)),
+                disable_multiplayer: Some(Some(true)),
+                disable_chat: Some(Some(true)),
+                jfr_profile: Some(Some(true)),
+                proxy_host: Some(Some("127.0.0.1".into())),
+                proxy_port: Some(Some(1080)),
+                extra_game_args: Some(Some(vec!["--tracy".into()])),
+                ..Default::default()
+            },
+            &global,
+            true,
+            CommentLocale::Zh,
+        )
+        .expect("patch official flags");
+
+        assert_eq!(cfg.graphics_backend.as_deref(), Some("vulkan"));
+        assert_eq!(cfg.vulkan_validation, Some(true));
+        assert_eq!(cfg.render_debug_labels, Some(true));
+        assert_eq!(cfg.fullscreen_width, Some(1920));
+        assert_eq!(cfg.fullscreen_height, Some(1080));
+        assert_eq!(cfg.demo, Some(true));
+        assert_eq!(cfg.disable_multiplayer, Some(true));
+        assert_eq!(cfg.disable_chat, Some(true));
+        assert_eq!(cfg.jfr_profile, Some(true));
+        assert_eq!(cfg.proxy_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(cfg.proxy_port, Some(1080));
+        assert_eq!(cfg.extra_game_args, Some(vec!["--tracy".into()]));
+
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("# WML 实例配置文件 (instance.toml)"));
+        assert!(raw.contains("graphics_backend = \"vulkan\""));
+
+        // Invalid graphics_backend must fail cleanly
+        let bad = InstanceConfig::patch_file(
+            &path,
+            &InstanceConfigPatch {
+                graphics_backend: Some(Some("directx12".into())),
+                ..Default::default()
+            },
+            &global,
+            true,
+            CommentLocale::Zh,
+        );
+        assert!(bad.is_err());
     }
 }

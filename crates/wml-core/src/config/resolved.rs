@@ -85,9 +85,22 @@ pub struct InstanceOverrides {
     pub min_memory_mb: Option<u32>,
     pub extra_jvm_args: Option<Vec<String>>,
     pub isolated: Option<bool>,
+    pub game_dir: Option<PathBuf>,
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
     pub fullscreen: Option<bool>,
+    pub fullscreen_width: Option<u32>,
+    pub fullscreen_height: Option<u32>,
+    pub graphics_backend: Option<String>,
+    pub vulkan_validation: Option<bool>,
+    pub render_debug_labels: Option<bool>,
+    pub demo: Option<bool>,
+    pub disable_multiplayer: Option<bool>,
+    pub disable_chat: Option<bool>,
+    pub jfr_profile: Option<bool>,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<u16>,
+    pub extra_game_args: Option<Vec<String>>,
     pub native_libs: InstanceNativeLibsConfig,
     pub quick_play: QuickPlayConfig,
 }
@@ -185,12 +198,25 @@ impl ResolvedConfig {
 #[derive(Debug, Clone)]
 pub struct LaunchConfig {
     pub isolate: bool,
+    pub game_dir: Option<PathBuf>,
     pub max_memory_mb: u32,
     pub min_memory_mb: u32,
     pub extra_jvm_args: Vec<String>,
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
     pub fullscreen: bool,
+    pub fullscreen_width: Option<u32>,
+    pub fullscreen_height: Option<u32>,
+    pub graphics_backend: Option<String>,
+    pub vulkan_validation: bool,
+    pub render_debug_labels: bool,
+    pub demo: bool,
+    pub disable_multiplayer: bool,
+    pub disable_chat: bool,
+    pub jfr_profile: bool,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<u16>,
+    pub extra_game_args: Vec<String>,
     pub show_game_log: bool,
     pub java_preference: JavaPreference,
     pub java_auto_download: bool,
@@ -269,8 +295,11 @@ impl LaunchConfig {
             .map(|o| o.quick_play.clone())
             .unwrap_or_default();
 
+        let game_dir = instance_cfg.and_then(|o| o.game_dir.clone());
+
         Self {
             isolate,
+            game_dir,
             max_memory_mb,
             min_memory_mb,
             extra_jvm_args,
@@ -283,6 +312,20 @@ impl LaunchConfig {
             fullscreen: instance_cfg
                 .and_then(|o| o.fullscreen)
                 .unwrap_or(global.fullscreen),
+            fullscreen_width: instance_cfg.and_then(|o| o.fullscreen_width),
+            fullscreen_height: instance_cfg.and_then(|o| o.fullscreen_height),
+            graphics_backend: instance_cfg.and_then(|o| o.graphics_backend.clone()),
+            vulkan_validation: instance_cfg.and_then(|o| o.vulkan_validation).unwrap_or(false),
+            render_debug_labels: instance_cfg.and_then(|o| o.render_debug_labels).unwrap_or(false),
+            demo: instance_cfg.and_then(|o| o.demo).unwrap_or(false),
+            disable_multiplayer: instance_cfg.and_then(|o| o.disable_multiplayer).unwrap_or(false),
+            disable_chat: instance_cfg.and_then(|o| o.disable_chat).unwrap_or(false),
+            jfr_profile: instance_cfg.and_then(|o| o.jfr_profile).unwrap_or(false),
+            proxy_host: instance_cfg.and_then(|o| o.proxy_host.clone()),
+            proxy_port: instance_cfg.and_then(|o| o.proxy_port),
+            extra_game_args: instance_cfg
+                .and_then(|o| o.extra_game_args.clone())
+                .unwrap_or_default(),
             show_game_log,
             java_preference,
             java_auto_download,

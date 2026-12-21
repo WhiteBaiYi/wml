@@ -412,7 +412,9 @@ pub async fn fetch_vanilla_metadata(
 }
 
 /// Downloads and verifies client JAR, logging config, libraries, natives, and assets
-/// for an assembled (vanilla or merged loader) `VersionMetadata`.
+/// Fast launch-time check & repair of client JAR, libraries, natives, and assets.
+/// Skips redundant download batches & progress popups when all files are already intact locally,
+/// while still repairing any missing or size-mismatched files automatically.
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_version_files(
     version: &VersionMetadata,
@@ -424,19 +426,112 @@ pub async fn ensure_version_files(
     mirror: &MirrorConfig,
     sink: &dyn EventSink,
 ) -> Result<()> {
-    let stages = StageTracker::new(3);
-    ensure_version_files_with_stages(
-        version,
-        minecraft_version,
-        instance_name,
-        paths,
-        game_dir,
-        downloader,
-        mirror,
-        sink,
-        &stages,
-    )
-    .await
+    let inst_dir = paths.version_dir(instance_name);
+    fs::create_dir_all(&inst_dir).map_err(|e| WmlError::io_path(&inst_dir, e))?;
+
+    let version_json = inst_dir.join("version.json");
+    if !version_json.is_file() {
+        version.save_file(&version_json)?;
+    }
+
+    // 1. Client JAR (only download if missing or size mismatch)
+    if let Some(client_dl) = version.downloads.as_ref().and_then(|d| d.client.as_ref()) {
+        let client_jar = inst_dir.join(format!("{minecraft_version}.jar"));
+        let intact = client_jar.is_file()
+            && client_dl
+                .size
+                .map(|sz| fs::metadata(&client_jar).map(|m| m.len()).unwrap_or(0) == sz)
+                .unwrap_or(true);
+        if !intact {
+            let primary = mirror.rewrite_mojang_url(&client_dl.url);
+            let mut urls = vec![primary.clone()];
+            if primary != client_dl.url {
+                urls.push(client_dl.url.clone());
+            }
+            info!(version = %minecraft_version, "repairing missing Minecraft client JAR");
+            downloader
+                .download_file(&DownloadTask {
+                    urls,
+                    dest: client_jar,
+                    checksum: client_dl.sha1.clone().map(Checksum::Sha1),
+                    label: format!("client-{minecraft_version}.jar"),
+                    expected_size: client_dl.size,
+                })
+                .await?;
+        }
+    }
+
+    // 2. Client log4j config (only download if missing or size mismatch)
+    if let Some(log_client) = version.logging.as_ref().and_then(|l| l.client.as_ref()) {
+        let log_cfg_dir = paths.asset_log_configs_dir();
+        let dest = log_cfg_dir.join(&log_client.file.id);
+        let intact = dest.is_file()
+            && (log_client.file.size == 0
+                || fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == log_client.file.size);
+        if !intact {
+            let primary = mirror.rewrite_mojang_url(&log_client.file.url);
+            let mut urls = vec![primary.clone()];
+            if primary != log_client.file.url {
+                urls.push(log_client.file.url.clone());
+            }
+            downloader
+                .download_file(&DownloadTask {
+                    urls,
+                    dest,
+                    checksum: Some(Checksum::Sha1(log_client.file.sha1.clone())),
+                    label: format!("log-config:{}", log_client.file.id),
+                    expected_size: (log_client.file.size > 0).then_some(log_client.file.size),
+                })
+                .await?;
+        }
+    }
+
+    // 3. Libraries (only download missing / size-mismatched JARs)
+    let rule_ctx = RuleContext::current();
+    let resolved = resolve_libraries(version, &paths.libraries_dir(), &rule_ctx, mirror)?;
+    let missing_libs: Vec<DownloadTask> = resolved
+        .download_tasks
+        .into_iter()
+        .filter(|task| {
+            if !task.dest.is_file() {
+                return true;
+            }
+            if let Some(sz) = task.expected_size {
+                fs::metadata(&task.dest).map(|m| m.len()).unwrap_or(0) != sz
+            } else {
+                false
+            }
+        })
+        .collect();
+    if !missing_libs.is_empty() {
+        info!(count = missing_libs.len(), "downloading missing libraries before launch");
+        sink.stage_with(
+            0,
+            0,
+            "download_libraries",
+            params_from([("count", missing_libs.len().to_string())]),
+        );
+        let _lib_stats = downloader
+            .download_many("download_libraries", missing_libs, sink)
+            .await?;
+    }
+
+    // 4. Extract natives if native jars exist and natives dir is missing/empty
+    let natives_dir = inst_dir.join("natives");
+    let natives_empty = !natives_dir.is_dir()
+        || fs::read_dir(&natives_dir)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(true);
+    if !resolved.native_jars.is_empty() && natives_empty {
+        let extracted = extract_natives(&resolved.native_jars, &natives_dir)?;
+        info!(extracted, dir = %natives_dir.display(), "extracted native libraries");
+    }
+
+    // 5. Fast asset verification (only downloads genuinely missing objects)
+    crate::minecraft::assets::ensure_assets_fast(version, paths, game_dir, downloader, mirror, sink)
+        .await?;
+
+    Ok(())
 }
 
 /// Same as [`ensure_version_files`], advancing a shared [`StageTracker`] so nested workflows

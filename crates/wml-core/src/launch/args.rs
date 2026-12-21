@@ -60,11 +60,13 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
         .ok_or_else(|| WmlError::Launch("version.json is missing `mainClass`".into()))?;
 
     let isolate = opts.launch_config.isolate;
-    let game_dir = if isolate {
-        opts.instance.instance_dir(opts.paths)
-    } else {
-        opts.paths.data_dir.clone()
-    };
+    let game_dir = opts.launch_config.game_dir.clone().unwrap_or_else(|| {
+        if isolate {
+            opts.instance.instance_dir(opts.paths)
+        } else {
+            opts.paths.data_dir.clone()
+        }
+    });
 
     let qp = &opts.launch_config.quick_play;
     qp.validate()?;
@@ -95,7 +97,7 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
     let has_custom_res =
         opts.launch_config.window_width.is_some() && opts.launch_config.window_height.is_some();
     let rule_ctx = RuleContext::current()
-        .with_feature("is_demo_user", false)
+        .with_feature("is_demo_user", opts.launch_config.demo)
         .with_feature("has_custom_resolution", has_custom_res)
         .with_feature("has_quick_plays_support", supports_quick_play && qp_log.is_some())
         .with_feature(
@@ -287,6 +289,78 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
     if opts.launch_config.fullscreen && !game_args.iter().any(|a| a == "--fullscreen") {
         game_args.push("--fullscreen".to_string());
     }
+    if let Some(fw) = opts.launch_config.fullscreen_width {
+        if !game_args.iter().any(|a| a == "--fullscreenWidth") {
+            game_args.push("--fullscreenWidth".to_string());
+            game_args.push(fw.to_string());
+        }
+    }
+    if let Some(fh) = opts.launch_config.fullscreen_height {
+        if !game_args.iter().any(|a| a == "--fullscreenHeight") {
+            game_args.push("--fullscreenHeight".to_string());
+            game_args.push(fh.to_string());
+        }
+    }
+
+    // Official Minecraft 26.4+ graphics backend & GPU debugging flags (verified from Main.class)
+    if is_mc_version_at_least_26_4(&opts.instance.minecraft_version) {
+        if let Some(backend) = opts
+            .launch_config
+            .graphics_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "vulkan" | "opengl"))
+        {
+            if !game_args.iter().any(|a| a == "--graphicsBackend") {
+                game_args.push("--graphicsBackend".to_string());
+                game_args.push(backend.to_string());
+            }
+        }
+        if opts.launch_config.vulkan_validation
+            && !game_args.iter().any(|a| a == "--vulkanValidation")
+        {
+            game_args.push("--vulkanValidation".to_string());
+        }
+        if opts.launch_config.render_debug_labels
+            && !game_args.iter().any(|a| a == "--renderDebugLabels")
+        {
+            game_args.push("--renderDebugLabels".to_string());
+        }
+    }
+
+    // Official Minecraft client mode & networking flags
+    if opts.launch_config.demo && !game_args.iter().any(|a| a == "--demo") {
+        game_args.push("--demo".to_string());
+    }
+    if opts.launch_config.disable_multiplayer
+        && !game_args.iter().any(|a| a == "--disableMultiplayer")
+    {
+        game_args.push("--disableMultiplayer".to_string());
+    }
+    if opts.launch_config.disable_chat && !game_args.iter().any(|a| a == "--disableChat") {
+        game_args.push("--disableChat".to_string());
+    }
+    if opts.launch_config.jfr_profile && !game_args.iter().any(|a| a == "--jfrProfile") {
+        game_args.push("--jfrProfile".to_string());
+    }
+    if let Some(host) = opts
+        .launch_config
+        .proxy_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !game_args.iter().any(|a| a == "--proxyHost") {
+            game_args.push("--proxyHost".to_string());
+            game_args.push(host.to_string());
+        }
+        if let Some(port) = opts.launch_config.proxy_port {
+            if port > 0 && !game_args.iter().any(|a| a == "--proxyPort") {
+                game_args.push("--proxyPort".to_string());
+                game_args.push(port.to_string());
+            }
+        }
+    }
 
     // Quick Play fallback injection:
     // - On 1.20+, inject `--quickPlay*` if the loader's version.json omitted Mojang's conditional rules.
@@ -326,6 +400,13 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
         }
     }
 
+    // Append custom user extra game args last so user overrides take effect cleanly.
+    for extra in &opts.launch_config.extra_game_args {
+        if !extra.trim().is_empty() {
+            game_args.push(extra.clone());
+        }
+    }
+
     Ok(LaunchPlan {
         jvm_args,
         main_class,
@@ -334,6 +415,85 @@ pub fn build_launch_plan(opts: &BuildLaunchOptions<'_>) -> Result<LaunchPlan> {
         native_libs: resolved_native_libs,
         replaced_lwjgl_jars,
     })
+}
+
+/// Checks whether a Minecraft version is 26.4+ (introduced official Vulkan / OpenGL backend selector).
+pub fn is_mc_version_at_least_26_4(mc_version: &str) -> bool {
+    let trimmed = mc_version.trim();
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if let Some(first) = parts.first().and_then(|s| s.parse::<u32>().ok()) {
+        if first > 26 {
+            return true;
+        }
+        if first == 26 {
+            if let Some(minor) = parts
+                .get(1)
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                return minor >= 4;
+            }
+        }
+    }
+    false
+}
+
+/// Synchronizes Minecraft 26.4+ `preferredGraphicsBackend` in `<game_dir>/options.txt` atomically,
+/// preserving all other user settings in `options.txt`.
+pub fn apply_graphics_backend_to_options_txt(
+    game_dir: &std::path::Path,
+    backend: Option<&str>,
+) -> Result<()> {
+    let desired = match backend.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("vulkan") => "vulkan",
+        Some(v) if v.eq_ignore_ascii_case("opengl") => "opengl",
+        _ => "default",
+    };
+
+    let options_path = game_dir.join("options.txt");
+    if !options_path.is_file() {
+        if desired == "default" {
+            return Ok(());
+        }
+        if let Some(parent) = options_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| WmlError::io_path(parent, e))?;
+        }
+        return crate::config::atomic_write_str(
+            &options_path,
+            &format!("preferredGraphicsBackend:\"{desired}\"\n"),
+        );
+    }
+
+    let raw = std::fs::read_to_string(&options_path)
+        .map_err(|e| WmlError::io_path(&options_path, e))?;
+    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let target_line = format!("preferredGraphicsBackend:\"{desired}\"");
+
+    let mut found = false;
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            if line.starts_with("preferredGraphicsBackend:") {
+                found = true;
+                target_line.clone()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+
+    if !found {
+        if desired == "default" {
+            return Ok(());
+        }
+        lines.push(target_line);
+    }
+
+    let mut out = lines.join(line_ending);
+    if !out.is_empty() {
+        out.push_str(line_ending);
+    }
+    crate::config::atomic_write_str(&options_path, &out)
 }
 
 /// Checks whether a version supports Minecraft 1.20+ Quick Play arguments.
@@ -773,5 +933,101 @@ mod tests {
             account: &acc,
         })
         .is_err());
+    }
+
+    #[test]
+    fn emits_mc_26_4_graphics_backend_official_flags_and_syncs_options_txt() {
+        use crate::config::InstanceOverrides;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StoragePaths::resolve(Some(tmp.path())).expect("paths");
+        let cfg = Config::default();
+        let acc = verified_test_account("Alex");
+
+        let inst_26_4 = Instance {
+            id: 1,
+            name: "mc264".into(),
+            aliases: Vec::new(),
+            state: InstallState::Ready,
+            minecraft_version: "26.4".into(),
+            loader: LoaderKind::Vanilla,
+            loader_version: None,
+            version_id: "26.4".into(),
+            isolated: true,
+            created_at: Utc::now(),
+            last_played: None,
+            java: None,
+            java_path: None,
+            max_memory_mb: None,
+        };
+        let ver_26_4: VersionMetadata = serde_json::from_str(
+            r#"{
+                "id": "26.4",
+                "mainClass": "net.minecraft.client.main.Main",
+                "arguments": {
+                    "jvm": ["-cp", "${classpath}"],
+                    "game": ["--username", "${auth_player_name}"]
+                },
+                "libraries": []
+            }"#,
+        )
+        .unwrap();
+
+        let overrides = InstanceOverrides {
+            graphics_backend: Some("opengl".into()),
+            vulkan_validation: Some(true),
+            render_debug_labels: Some(true),
+            fullscreen: Some(true),
+            fullscreen_width: Some(2560),
+            fullscreen_height: Some(1440),
+            demo: Some(true),
+            disable_multiplayer: Some(true),
+            disable_chat: Some(true),
+            jfr_profile: Some(true),
+            proxy_host: Some("127.0.0.1".into()),
+            proxy_port: Some(1080),
+            extra_game_args: Some(vec!["--customFlag".into(), "42".into()]),
+            ..Default::default()
+        };
+        let launch_cfg = LaunchConfig::resolve(
+            &LaunchCliOverrides::default(),
+            &EnvOverrides::default(),
+            &inst_26_4,
+            Some(&overrides),
+            &cfg,
+        );
+        let plan = build_launch_plan(&BuildLaunchOptions {
+            instance: &inst_26_4,
+            version: &ver_26_4,
+            paths: &paths,
+            launch_config: &launch_cfg,
+            account: &acc,
+        })
+        .expect("plan 26.4");
+
+        assert!(plan.game_args.windows(2).any(|w| w == ["--graphicsBackend", "opengl"]));
+        assert!(plan.game_args.contains(&"--vulkanValidation".to_string()));
+        assert!(plan.game_args.contains(&"--renderDebugLabels".to_string()));
+        assert!(plan.game_args.windows(2).any(|w| w == ["--fullscreenWidth", "2560"]));
+        assert!(plan.game_args.windows(2).any(|w| w == ["--fullscreenHeight", "1440"]));
+        assert!(plan.game_args.contains(&"--demo".to_string()));
+        assert!(plan.game_args.contains(&"--disableMultiplayer".to_string()));
+        assert!(plan.game_args.contains(&"--disableChat".to_string()));
+        assert!(plan.game_args.contains(&"--jfrProfile".to_string()));
+        assert!(plan.game_args.windows(2).any(|w| w == ["--proxyHost", "127.0.0.1"]));
+        assert!(plan.game_args.windows(2).any(|w| w == ["--proxyPort", "1080"]));
+        assert!(plan.game_args.windows(2).any(|w| w == ["--customFlag", "42"]));
+
+        // options.txt sync preserves existing lines and updates preferredGraphicsBackend
+        let game_dir = tmp.path().join("mc264-game");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let opt_path = game_dir.join("options.txt");
+        std::fs::write(&opt_path, "fov:0.0\npreferredGraphicsBackend:\"default\"\nmaxFps:120\n")
+            .unwrap();
+        apply_graphics_backend_to_options_txt(&game_dir, Some("vulkan")).unwrap();
+        let after = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(after.contains("fov:0.0"));
+        assert!(after.contains("preferredGraphicsBackend:\"vulkan\""));
+        assert!(after.contains("maxFps:120"));
     }
 }

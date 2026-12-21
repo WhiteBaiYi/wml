@@ -30,9 +30,10 @@ pub mod log {
 pub mod inst {
     pub use crate::content::*;
     pub use crate::launch::{
-        build_launch_plan, run_minecraft, run_minecraft_with_stop, BuildLaunchOptions,
-        InstanceNativeLibsConfig, LaunchPlan, NativeLibMode, NativeLibOverride, NativeLibsConfig,
-        ResolvedNativeLibs, RunOptions, RunOutcome,
+        build_launch_plan, force_kill_process_tree, run_minecraft, run_minecraft_with_stop,
+        run_minecraft_with_stop_and_pid, BuildLaunchOptions, InstanceNativeLibsConfig, LaunchPlan,
+        NativeLibMode, NativeLibOverride, NativeLibsConfig, ResolvedNativeLibs, RunOptions,
+        RunOutcome,
     };
     pub use crate::loader::*;
     pub use crate::minecraft::*;

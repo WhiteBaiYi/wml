@@ -49,7 +49,7 @@ impl StoragePaths {
 
         if cfg!(target_os = "windows") {
             let cwd = env::current_dir()?;
-            let root = cwd.join(".wml");
+            let root = resolve_windows_data_root(&cwd)?;
             return Ok(Self {
                 config_dir: root.clone(),
                 data_dir: root.clone(),
@@ -276,6 +276,91 @@ pub fn resolve_os_secrets_dir() -> Result<PathBuf> {
     }
 }
 
+/// On Windows, keeps portable `<cwd>\.wml` when launched from a normal writable user folder,
+/// but automatically falls back to WML's dedicated `%APPDATA%\wml` directory (never `.minecraft`)
+/// when launched from protected/install directories (`Program Files`, `Windows`, NSIS install dir)
+/// or any read-only folder so non-admin users can always launch WML cleanly.
+fn resolve_windows_data_root(cwd: &Path) -> Result<PathBuf> {
+    let portable = cwd.join(".wml");
+    if !is_protected_windows_dir(cwd) && is_dir_writable_for_wml(cwd, &portable) {
+        return Ok(portable);
+    }
+
+    if let Some(app_data) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(app_data).join("wml"));
+    }
+    if let Some(base) = directories::BaseDirs::new() {
+        return Ok(base.config_dir().join("wml"));
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(local).join("wml").join("data"));
+    }
+    Ok(portable)
+}
+
+fn is_protected_windows_dir(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+
+    for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "WINDIR", "SYSTEMROOT"] {
+        if let Some(val) = env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let prefix = val
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !prefix.is_empty() && (norm == prefix || norm.starts_with(&format!("{prefix}\\"))) {
+                return true;
+            }
+        }
+    }
+
+    // Fallback pattern check for standard Windows system/install roots even if env vars are absent
+    if norm.contains("\\program files\\")
+        || norm.ends_with("\\program files")
+        || norm.contains("\\program files (x86)\\")
+        || norm.ends_with("\\program files (x86)")
+        || norm.contains("\\windows\\")
+        || norm.ends_with("\\windows")
+        || norm.contains("\\appdata\\local\\programs\\")
+    {
+        return true;
+    }
+
+    // Avoid storing user data inside the NSIS per-user install folder (%LOCALAPPDATA%\WML)
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let nsis_dir = PathBuf::from(local)
+            .join("WML")
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if norm == nsis_dir || norm.starts_with(&format!("{nsis_dir}\\")) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_dir_writable_for_wml(cwd: &Path, portable: &Path) -> bool {
+    let target = if portable.is_dir() { portable } else { cwd };
+    let probe = target.join(format!(".wml-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn dirs_fallback_home() -> Option<PathBuf> {
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(home));
@@ -352,5 +437,14 @@ mod tests {
         assert_eq!(paths.data_dir, tmp1.path());
         assert!(!paths.secrets_dir.starts_with(tmp1.path()));
         assert!(!paths.secrets_dir.starts_with(tmp2.path()));
+    }
+
+    #[test]
+    fn detects_protected_windows_install_directories() {
+        assert!(is_protected_windows_dir(Path::new(r"C:\Program Files\WML")));
+        assert!(is_protected_windows_dir(Path::new(r"C:\Program Files (x86)\WML")));
+        assert!(is_protected_windows_dir(Path::new(r"C:\Windows\System32")));
+        assert!(!is_protected_windows_dir(Path::new(r"D:\Games\WML")));
+        assert!(!is_protected_windows_dir(Path::new(r"C:\Users\tester\Downloads\wml")));
     }
 }
