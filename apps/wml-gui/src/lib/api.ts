@@ -191,9 +191,22 @@ export interface InstanceConfig {
   min_memory_mb?: number
   extra_jvm_args?: string[]
   isolated?: boolean
+  game_dir?: string
   window_width?: number
   window_height?: number
   fullscreen?: boolean
+  fullscreen_width?: number
+  fullscreen_height?: number
+  graphics_backend?: 'default' | 'vulkan' | 'opengl' | string
+  vulkan_validation?: boolean
+  render_debug_labels?: boolean
+  demo?: boolean
+  disable_multiplayer?: boolean
+  disable_chat?: boolean
+  jfr_profile?: boolean
+  proxy_host?: string
+  proxy_port?: number
+  extra_game_args?: string[]
   native_libs?: {
     lwjgl?: string
     lwjgl_path?: string
@@ -256,6 +269,8 @@ export interface ModSearchResult {
   title: string
   description: string
   downloads: number
+  categories?: string[]
+  icon_url?: string
 }
 
 export interface ModSearchPage {
@@ -403,6 +418,34 @@ export interface LoaderUpgradeCheck {
   up_to_date: boolean
 }
 
+export interface LaunchPreflightIssue {
+  code:
+    | 'instance_not_ready'
+    | 'no_account'
+    | 'java_missing'
+    | 'java_too_old'
+    | 'pending_curseforge_mods'
+    | 'low_memory'
+    | 'invalid_native_lib'
+    | string
+  severity: 'blocking' | 'warning'
+  required_java_major?: number
+  found_java_major?: number
+  suggested_java_component?: string
+  pending_mods_count?: number
+  max_memory_mb?: number
+  detail?: string
+}
+
+export interface LaunchPreflightReport {
+  ok: boolean
+  instance_name: string
+  minecraft_version: string
+  loader: string
+  required_java_major: number
+  issues: LaunchPreflightIssue[]
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const resp = await invoke<CoreResponse<T>>(cmd, args)
   return resp.data
@@ -411,7 +454,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 export const api = {
   bootstrap: () => call<BootstrapData>('app_bootstrap'),
   cfgSet: (key: string, value: string) => call<Config>('cfg_set', { key, value }),
-  openPath: (path: string) => call<boolean>('open_path_in_os', { path }),
+  openPath: (path: string, createIfMissing = false) =>
+    call<boolean>('open_path_in_os', { path, createIfMissing }),
 
   instList: () => call<Instance[]>('inst_list'),
   instInfo: (target: string) => call<InstanceDetailData>('inst_info', { target }),
@@ -439,8 +483,11 @@ export const api = {
   }) => call<{ output_path: string; indexed_files: number; override_files: number }>('inst_export_mrpack', args),
   instSearchVersions: (args: { snapshots?: boolean; old?: boolean; loader?: string; mc?: string }) =>
     call<VersionCatalogItem[]>('inst_search_versions', args),
-  instLaunch: (target: string) => call<RunningGameSnapshot>('inst_launch', { target }),
+  instPreflight: (target: string) => call<LaunchPreflightReport>('inst_preflight', { target }),
+  instLaunch: (target: string, allowIncompatibleJava = false) =>
+    call<RunningGameSnapshot>('inst_launch', { target, allowIncompatibleJava }),
   instStop: () => call<boolean>('inst_stop'),
+  taskCancel: () => call<boolean>('task_cancel'),
 
   modList: (target: string) =>
     call<{ instance: string; mods: InstalledMod[]; pending_mods: ManualCurseForgeMod[] }>('mod_list', {
@@ -491,7 +538,8 @@ export const api = {
   authLogout: (account: string) => call<string>('auth_logout', { account }),
   authRefresh: (account?: string) => call<string>('auth_refresh', { account }),
 
-  skinProfile: () => call<SkinProfileData>('skin_profile'),
+  skinProfile: (forceRefresh = false) =>
+    call<SkinProfileData>('skin_profile', { forceRefresh }),
   skinUpload: (pngPath: string, variant: 'classic' | 'slim') =>
     call<SkinProfileData>('skin_upload', { pngPath, variant }),
   skinReset: () => call<SkinProfileData>('skin_reset'),
@@ -503,7 +551,10 @@ export const api = {
   wardrobeRemove: (id: string) => call<string>('wardrobe_remove', { id }),
   wardrobeApply: (id: string) => call<SkinProfileData>('wardrobe_apply', { id }),
 
-  javaList: () => call<{ default_selection: string; auto_download: boolean; runtimes: DiscoveredJava[] }>('java_list'),
+  javaList: (forceRefresh = false) =>
+    call<{ default_selection: string; auto_download: boolean; runtimes: DiscoveredJava[] }>('java_list', {
+      forceRefresh,
+    }),
   javaAdd: (spec: string) => call<{ component: string; version_name: string }>('java_add', { spec }),
   javaUse: (spec: string) => call<string>('java_use', { spec }),
   javaRemove: (spec: string) => call<string>('java_remove', { spec }),

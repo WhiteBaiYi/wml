@@ -5,7 +5,7 @@ import SkinAvatar2D from '../components/SkinAvatar2D.vue'
 import McBlockIcon from '../components/McBlockIcon.vue'
 import NewInstanceModal from '../components/NewInstanceModal.vue'
 import { api, extractErrorMessage, type Instance } from '../lib/api'
-import { appStore, pushToast, refreshBootstrap } from '../lib/state'
+import { appStore, openSettingsSection, pushToast, refreshBootstrap, requestSmartLaunch } from '../lib/state'
 import { tr } from '../lib/i18n'
 
 const showNewModal = ref(false)
@@ -57,17 +57,10 @@ async function launchOrStop() {
     showNewModal.value = true
     return
   }
-  if (!currentAccount.value) {
-    pushToast('warn', tr('请先完成 Microsoft 正版登录', 'Please sign in with Microsoft first'))
-    appStore.activeTab = 'settings'
-    return
-  }
 
   launching.value = true
   try {
-    await api.instLaunch(currentInstance.value.name)
-  } catch (err) {
-    pushToast('error', extractErrorMessage(err))
+    await requestSmartLaunch(currentInstance.value.name)
   } finally {
     launching.value = false
   }
@@ -84,7 +77,7 @@ async function launchOrStop() {
           type="button"
           class="mc-slot shrink-0 transition hover:scale-105"
           :title="tr('管理账号与 2D 皮肤', 'Manage account & 2D skin')"
-          @click="appStore.activeTab = 'settings'"
+          @click="openSettingsSection('account')"
         >
           <SkinAvatar2D :src="appStore.skinProfile?.active_skin_data_url" :size="44" rounded="rounded-md" />
         </button>

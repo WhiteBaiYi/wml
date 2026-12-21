@@ -3,26 +3,28 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
+  AlertTriangle,
   Box,
+  CheckCircle2,
   ChevronRight,
   Compass,
   Copy,
-  Eye,
+  Info,
   Minus,
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
   ShieldCheck,
   Square,
-  Wrench,
   X,
+  XCircle,
 } from 'lucide-vue-next'
 import ShowcaseView from './views/ShowcaseView.vue'
 import HomeView from './views/HomeView.vue'
 import InstancesView from './views/InstancesView.vue'
-import ToolsView from './views/ToolsView.vue'
 import SettingsView from './views/SettingsView.vue'
 import DownloadDrawer from './components/DownloadDrawer.vue'
+import LaunchPreflightModal from './components/LaunchPreflightModal.vue'
 import ModpackDropModal from './components/ModpackDropModal.vue'
 import SkinAvatar2D from './components/SkinAvatar2D.vue'
 import McBlockIcon from './components/McBlockIcon.vue'
@@ -32,6 +34,8 @@ import {
   appStore,
   extractFromVideoFrame,
   initAppListeners,
+  openInstanceLogs,
+  openSettingsSection,
   pushToast,
   toggleSidebar,
   type NavTab,
@@ -115,17 +119,15 @@ const activeInstance = computed<Instance | null>(() => {
 const currentTabLabel = computed(() => {
   switch (appStore.activeTab) {
     case 'showcase':
-      return tr('主览', 'Showcase')
+      return tr('看台', 'Showcase')
     case 'home':
       return tr('启动台', 'Home')
     case 'instances':
       return appStore.selectedInstanceDetail
-        ? `${tr('实例库', 'Instances')} / ${appStore.selectedInstanceDetail}`
-        : tr('实例与模组', 'Instances & Mods')
-    case 'tools':
-      return tr('工具与日志', 'Tools & Logs')
+        ? `${tr('实例', 'Instances')} / ${appStore.selectedInstanceDetail}`
+        : tr('实例', 'Instances')
     default:
-      return tr('账号与设置', 'Settings & Skins')
+      return tr('设置', 'Settings')
   }
 })
 
@@ -165,6 +167,7 @@ async function winClose() {
 function openActiveInstanceSettings() {
   if (activeInstance.value) {
     appStore.selectedInstanceDetail = activeInstance.value.name
+    appStore.instanceDetailTab = 'overview'
   }
   appStore.activeTab = 'instances'
 }
@@ -172,6 +175,10 @@ function openActiveInstanceSettings() {
 function switchTab(id: NavTab) {
   appStore.activeTab = id
   appStore.selectedInstanceDetail = null
+}
+
+function returnToShowcase() {
+  appStore.activeTab = appStore.activeTab === 'showcase' ? 'home' : 'showcase'
 }
 
 onMounted(async () => {
@@ -274,12 +281,20 @@ onUnmounted(() => {
           <PanelLeftOpen v-if="appStore.sidebarCollapsed" class="h-4 w-4" />
           <PanelLeftClose v-else class="h-4 w-4" />
         </button>
-        <img
-          :src="appIconUrl"
-          alt="WML"
-          class="h-6 w-6 shrink-0 rounded-md object-contain drop-shadow-sm pointer-events-none"
-        />
-        <span class="glass-title text-[13px] tracking-tight pointer-events-none">WML</span>
+        <button
+          type="button"
+          class="flex items-center gap-2 rounded-lg px-1.5 py-0.5 transition hover:bg-black/6"
+          :title="appStore.activeTab === 'showcase' ? tr('返回启动台', 'Back to Launchpad') : tr('返回顶层看台', 'Return to Top Showcase')"
+          @click.stop="returnToShowcase"
+          @dblclick.stop
+        >
+          <img
+            :src="appIconUrl"
+            alt="WML"
+            class="h-6 w-6 shrink-0 rounded-md object-contain drop-shadow-sm"
+          />
+          <span class="glass-title text-[13px] tracking-tight">WML</span>
+        </button>
         <span class="pigment-pill rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold pointer-events-none">
           v{{ appStore.version }}
         </span>
@@ -330,7 +345,7 @@ onUnmounted(() => {
           <button
             type="button"
             class="card group flex w-full items-center gap-2.5 !rounded-2xl p-2.5 text-left hover:bg-white/85"
-            @click="switchTab('settings')"
+            @click="openSettingsSection('account')"
           >
             <div class="mc-slot shrink-0">
               <SkinAvatar2D :src="appStore.skinProfile?.active_skin_data_url" :size="40" rounded="rounded-md" />
@@ -382,20 +397,6 @@ onUnmounted(() => {
               type="button"
               class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
               :class="
-                appStore.activeTab === 'showcase'
-                  ? 'btn-primary !justify-start !py-2 !text-[13px]'
-                  : 'glass-text text-muted hover:bg-white/45 hover:text-[color:var(--text-primary)]'
-              "
-              @click="switchTab('showcase')"
-            >
-              <Eye class="h-4 w-4 shrink-0" />
-              <span class="truncate">{{ tr('主览展示', 'Showcase') }}</span>
-            </button>
-
-            <button
-              type="button"
-              class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
-              :class="
                 appStore.activeTab === 'home'
                   ? 'btn-primary !justify-start !py-2 !text-[13px]'
                   : 'glass-text text-muted hover:bg-white/45 hover:text-[color:var(--text-primary)]'
@@ -412,19 +413,27 @@ onUnmounted(() => {
               :class="
                 appStore.activeTab === 'instances'
                   ? 'btn-primary !justify-between !py-2 !text-[13px]'
-                  : 'text-muted hover:bg-white/60 hover:text-[color:var(--text-primary)]'
+                  : 'glass-text text-muted hover:bg-white/60 hover:text-[color:var(--text-primary)]'
               "
               @click="switchTab('instances')"
             >
               <span class="flex min-w-0 items-center gap-2.5">
                 <Box class="h-4 w-4 shrink-0" />
-                <span class="truncate">{{ tr('实例与模组', 'Instances') }}</span>
+                <span class="truncate">{{ tr('实例', 'Instances') }}</span>
               </span>
               <span
-                class="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px]"
-                :class="appStore.activeTab === 'instances' ? 'bg-white/20 text-white' : 'bg-black/8 text-muted'"
+                class="flex shrink-0 items-center gap-1.5"
               >
-                {{ appStore.instances.length }}
+                <span
+                  v-if="appStore.runningGame.running"
+                  class="h-2 w-2 animate-pulse rounded-full bg-sage-500"
+                />
+                <span
+                  class="rounded-md px-1.5 py-0.5 font-mono text-[10px]"
+                  :class="appStore.activeTab === 'instances' ? 'bg-white/20 text-white' : 'bg-black/8 text-muted'"
+                >
+                  {{ appStore.instances.length }}
+                </span>
               </span>
             </button>
           </div>
@@ -435,49 +444,35 @@ onUnmounted(() => {
 
             <button
               type="button"
-              class="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
-              :class="
-                appStore.activeTab === 'tools'
-                  ? 'btn-primary !justify-between !py-2 !text-[13px]'
-                  : 'text-muted hover:bg-white/60 hover:text-[color:var(--text-primary)]'
-              "
-              @click="switchTab('tools')"
-            >
-              <span class="flex min-w-0 items-center gap-2.5">
-                <Wrench class="h-4 w-4 shrink-0" />
-                <span class="truncate">{{ tr('工具与日志', 'Tools & Logs') }}</span>
-              </span>
-              <span
-                v-if="appStore.runningGame.running"
-                class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sage-500"
-              />
-            </button>
-
-            <button
-              type="button"
               class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
               :class="
                 appStore.activeTab === 'settings'
                   ? 'btn-primary !justify-start !py-2 !text-[13px]'
-                  : 'text-muted hover:bg-white/60 hover:text-[color:var(--text-primary)]'
+                  : 'glass-text text-muted hover:bg-white/60 hover:text-[color:var(--text-primary)]'
               "
               @click="switchTab('settings')"
             >
               <Settings class="h-4 w-4 shrink-0" />
-              <span class="truncate">{{ tr('设置与换肤', 'Settings & Skins') }}</span>
+              <span class="truncate">{{ tr('设置', 'Settings') }}</span>
             </button>
           </div>
         </div>
 
         <!-- Bottom Status Footer -->
         <div class="mt-4 space-y-2 pt-2">
-          <div
+          <button
             v-if="appStore.runningGame.running"
-            class="card-subtle flex items-center gap-2 px-2.5 py-2 text-xs text-sage-600"
+            type="button"
+            class="card-subtle flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs text-sage-600 transition hover:border-sage-500/40"
+            :title="tr('点击查看运行实例的实时日志', 'View live game logs')"
+            @click="openInstanceLogs()"
           >
-            <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sage-500" />
-            <span class="truncate font-semibold">{{ appStore.runningGame.instance }}</span>
-          </div>
+            <span class="flex min-w-0 items-center gap-2">
+              <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sage-500" />
+              <span class="truncate font-semibold">{{ appStore.runningGame.instance }}</span>
+            </span>
+            <ChevronRight class="h-3.5 w-3.5 shrink-0 opacity-70" />
+          </button>
 
           <div class="flex items-center justify-between px-1 font-mono text-[10px] text-faint">
             <span>{{ appStore.glassMode === 'md3' ? 'Material 3' : appStore.glassMode === 'clear' ? 'Liquid Clear' : 'Tinted Glass' }}</span>
@@ -491,7 +486,6 @@ onUnmounted(() => {
         <ShowcaseView v-if="appStore.activeTab === 'showcase'" />
         <HomeView v-else-if="appStore.activeTab === 'home'" />
         <InstancesView v-else-if="appStore.activeTab === 'instances'" />
-        <ToolsView v-else-if="appStore.activeTab === 'tools'" />
         <SettingsView v-else />
       </main>
     </div>
@@ -523,29 +517,44 @@ onUnmounted(() => {
         @close="appStore.droppedModpackPath = null"
       />
 
-      <DownloadDrawer />
+      <LaunchPreflightModal
+        v-if="appStore.preflightReport"
+        :report="appStore.preflightReport"
+        @close="appStore.preflightReport = null"
+      />
 
-      <!-- Top-Right Toast Stack -->
-      <div class="pointer-events-none fixed right-4 top-12 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
+      <!-- Unified Bottom-Left Notifications & Download Progress Stack (Matches Active Liquid Glass / Tinted / MD3 Theme!) -->
+      <div class="pointer-events-none fixed bottom-4 left-4 z-50 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-2.5">
         <div
           v-for="t in appStore.toasts"
           :key="t.id"
-          class="pointer-events-auto flex items-start justify-between gap-2.5 rounded-2xl border px-4 py-3 text-xs shadow-xl backdrop-blur-xl"
-          :class="{
-            'border-sage-500/40 bg-sage-600/95 text-linen-50': t.kind === 'success',
-            'border-clay-500/45 bg-clay-600/95 text-linen-50': t.kind === 'error',
-            'border-ochre-500/45 bg-ochre-600/95 text-linen-50': t.kind === 'warn',
-            'border-iris-500/40 bg-iris-600/95 text-linen-50': t.kind === 'info',
-          }"
+          class="card relief-surface glass-toast overflow-hidden"
         >
-          <span class="leading-relaxed font-medium select-text">{{ t.text }}</span>
+          <span
+            class="glass-toast-bar"
+            :class="{
+              'bg-sage-500': t.kind === 'success',
+              'bg-clay-500': t.kind === 'error',
+              'bg-ochre-500': t.kind === 'warn',
+              'bg-[color:var(--pigment-primary)]': t.kind === 'info',
+            }"
+          />
+          <div class="flex min-w-0 flex-1 items-start gap-2.5 pl-1">
+            <CheckCircle2 v-if="t.kind === 'success'" class="mt-0.5 h-4 w-4 shrink-0 text-sage-600" />
+            <XCircle v-else-if="t.kind === 'error'" class="mt-0.5 h-4 w-4 shrink-0 text-clay-600" />
+            <AlertTriangle v-else-if="t.kind === 'warn'" class="mt-0.5 h-4 w-4 shrink-0 text-ochre-600" />
+            <Info v-else class="mt-0.5 h-4 w-4 shrink-0 pigment-text" />
+            <span class="glass-text leading-relaxed font-semibold select-text">{{ t.text }}</span>
+          </div>
           <button
-            class="shrink-0 opacity-80 transition hover:opacity-100"
+            class="shrink-0 rounded-lg p-0.5 text-faint transition hover:bg-black/8 hover:text-[color:var(--text-primary)]"
             @click="appStore.toasts = appStore.toasts.filter((x) => x.id !== t.id)"
           >
             <X class="h-3.5 w-3.5" />
           </button>
         </div>
+
+        <DownloadDrawer />
       </div>
     </Teleport>
   </div>

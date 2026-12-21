@@ -18,7 +18,7 @@ import {
 import McBlockIcon from '../components/McBlockIcon.vue'
 import NewInstanceModal from '../components/NewInstanceModal.vue'
 import { api, extractErrorMessage, type Instance, type InstanceDetailData } from '../lib/api'
-import { appStore, pushToast, refreshBootstrap } from '../lib/state'
+import { appStore, openInstanceLogs, pushToast, refreshBootstrap, requestSmartLaunch } from '../lib/state'
 import { tr } from '../lib/i18n'
 
 const showNewModal = ref(false)
@@ -34,11 +34,6 @@ const currentInstance = computed<Instance | null>(() => {
     if (found) return found
   }
   return appStore.instances[0]
-})
-
-const currentAccount = computed(() => {
-  if (!appStore.selectedAccount) return null
-  return appStore.accounts.find((a) => a.username === appStore.selectedAccount) ?? appStore.accounts[0] ?? null
 })
 
 const isCurrentRunning = computed(
@@ -105,17 +100,10 @@ async function launchOrStop() {
     showNewModal.value = true
     return
   }
-  if (!currentAccount.value) {
-    pushToast('warn', tr('请先点击左侧账号卡片完成 Microsoft 正版登录', 'Please sign in with Microsoft first'))
-    appStore.activeTab = 'settings'
-    return
-  }
 
   launching.value = true
   try {
-    await api.instLaunch(currentInstance.value.name)
-  } catch (err) {
-    pushToast('error', extractErrorMessage(err))
+    await requestSmartLaunch(currentInstance.value.name)
   } finally {
     launching.value = false
   }
@@ -147,7 +135,7 @@ onMounted(loadActiveDetail)
         <button
           v-if="appStore.runningGame.running"
           class="btn-secondary !py-1.5 text-xs"
-          @click="appStore.activeTab = 'tools'"
+          @click="openInstanceLogs()"
         >
           <Terminal class="h-3.5 w-3.5 text-sage-500" />
           {{ tr('实时日志', 'Live Logs') }}

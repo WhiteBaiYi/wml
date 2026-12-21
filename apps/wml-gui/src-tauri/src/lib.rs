@@ -82,9 +82,43 @@ fn handle_wmlbg_request(
         .unwrap()
 }
 
+#[cfg(windows)]
+fn show_startup_error_box(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: isize,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    let text: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+    let caption: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        // MB_OK | MB_ICONERROR = 0x0000_0010
+        MessageBoxW(0, text.as_ptr(), caption.as_ptr(), 0x10);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let gui_state = GuiState::initialize().expect("failed to initialize WML GUI state");
+    let gui_state = match GuiState::initialize() {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!(
+                "WML 启动器初始化失败 / Failed to initialize WML:\n\n{err}\n\n如安装在只读目录，请尝试移动程序或检查用户目录权限。"
+            );
+            #[cfg(windows)]
+            show_startup_error_box("WML Startup Error", &msg);
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -108,8 +142,10 @@ pub fn run() {
             commands::inst_remove,
             commands::inst_export_mrpack,
             commands::inst_search_versions,
+            commands::inst_preflight,
             commands::inst_launch,
             commands::inst_stop,
+            commands::task_cancel,
             commands::mod_list,
             commands::mod_search,
             commands::mod_add,

@@ -278,6 +278,22 @@ html[data-ui-style='md3'] .relief-surface::after {
   display: none;
 }
 
+/* Theme-Aware Floating Toast Notification (Inherits Liquid Glass / Tinted Glass / Material Design 3) */
+.glass-toast {
+  position: relative;
+  color: var(--text-primary);
+  @apply pointer-events-auto flex items-start justify-between gap-2.5 px-4 py-3 text-xs;
+}
+
+.glass-toast-bar {
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3.5px;
+  border-radius: 0 999px 999px 0;
+}
+
 /* Dedicated GPU-backed vertical scroll container to prevent WebView2/Chromium stale bottom clip on dynamic UI updates */
 .scroll-stage {
   overflow-x: hidden;

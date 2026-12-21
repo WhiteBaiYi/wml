@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ const THROTTLE_INTERVAL: Duration = Duration::from_millis(80);
 pub struct RunningGameHandle {
     pub instance_name: String,
     pub stop_tx: Option<oneshot::Sender<()>>,
+    pub child_pid: Arc<AtomicU32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +59,8 @@ pub struct GuiState {
     pub accounts: AccountStore,
     pub log_session: LogSession,
     pub running_game: Arc<AsyncMutex<Option<RunningGameHandle>>>,
+    pub active_download_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    pub java_cache: Arc<Mutex<Option<Vec<wml_core::java::DiscoveredJava>>>>,
     pub write_lock: AsyncMutex<()>,
 }
 
@@ -112,6 +116,8 @@ impl GuiState {
             accounts,
             log_session,
             running_game: Arc::new(AsyncMutex::new(None)),
+            active_download_task: Arc::new(Mutex::new(None)),
+            java_cache: Arc::new(Mutex::new(None)),
             write_lock: AsyncMutex::new(()),
         })
     }

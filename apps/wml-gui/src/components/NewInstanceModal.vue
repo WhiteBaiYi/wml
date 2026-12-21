@@ -108,10 +108,21 @@ async function submit() {
     emit('installed', res.instance.name)
     emit('close')
   } catch (err) {
-    pushToast('error', extractErrorMessage(err))
+    const msg = extractErrorMessage(err)
+    if (!msg.toLowerCase().includes('cancelled')) {
+      pushToast('error', msg)
+    }
   } finally {
     installing.value = false
   }
+}
+
+async function cancelOrClose() {
+  if (installing.value) {
+    await api.taskCancel().catch(() => {})
+    installing.value = false
+  }
+  emit('close')
 }
 
 onMounted(loadMcVersions)
@@ -250,8 +261,8 @@ watch([selectedMc, selectedLoader], loadLoaderVersions)
         </div>
 
         <div class="mt-5 flex justify-end gap-2">
-          <button type="button" class="btn-secondary" :disabled="installing" @click="emit('close')">
-            {{ tr('取消', 'Cancel') }}
+          <button type="button" class="btn-secondary" @click="cancelOrClose">
+            {{ installing ? tr('终止安装', 'Cancel Install') : tr('取消', 'Cancel') }}
           </button>
           <button
             type="button"

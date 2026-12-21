@@ -1,17 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import {
+  Activity,
+  Archive,
+  Bug,
   Check,
+  CheckCircle2,
+  Coffee,
   Copy,
+  Download,
   Droplets,
   ExternalLink,
   FolderOpen,
   Image as ImageIcon,
   Layers,
+  Lightbulb,
   Loader2,
   LogIn,
   LogOut,
+  MessageSquare,
   Palette,
   Pause,
   Play,
@@ -21,11 +29,22 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Square,
+  Tag,
   Trash2,
+  TriangleAlert,
   Upload,
+  User,
+  XCircle,
 } from 'lucide-vue-next'
 import SkinAvatar2D from '../components/SkinAvatar2D.vue'
-import { api, extractErrorMessage, type WardrobeSkinItem } from '../lib/api'
+import {
+  api,
+  extractErrorMessage,
+  type DiscoveredJava,
+  type DoctorReport,
+  type WardrobeSkinItem,
+} from '../lib/api'
 import {
   applyBackgroundAndExtract,
   appStore,
@@ -37,11 +56,14 @@ import {
   setGlassOpacity,
   setLiveVideoPalette,
   setReliefStrength,
+  setSkinProfile,
+  type SettingsSubTab,
 } from '../lib/state'
 import { tr } from '../lib/i18n'
 
 const loggingIn = ref(false)
 const skinBusy = ref(false)
+const applyingWardrobeId = ref<string | null>(null)
 const skinVariant = ref<'classic' | 'slim'>('classic')
 const wardrobe = ref<WardrobeSkinItem[]>([])
 const copiedCode = ref(false)
@@ -69,6 +91,156 @@ const dlRetries = ref(3)
 const dlSlots = ref(5)
 const savingCfg = ref(false)
 const bgBusy = ref(false)
+
+// Cached Java & Environment Doctor (merged from old Tools page)
+const javaLoading = ref(false)
+const javaInstalling = ref<string | null>(null)
+const defaultJavaSelection = ref('auto')
+const runtimes = ref<DiscoveredJava[]>([])
+const javaLoadedOnce = ref(false)
+const doctorLoading = ref(false)
+const doctorReport = ref<DoctorReport | null>(null)
+const copiedEnvSummary = ref(false)
+const exportingFeedbackBundle = ref(false)
+
+const REPO_URL = 'https://github.com/WhiteBaiYi/wml'
+
+const envSummaryText = computed(() => {
+  const inst = appStore.selectedInstance ?? '(none)'
+  const javaSel = appStore.config?.java?.selection ?? 'auto'
+  return [
+    `- WML Version: v${appStore.version}`,
+    `- Platform: ${appStore.os}/${appStore.arch}`,
+    `- UI Style: ${appStore.glassMode}`,
+    `- Instances: ${appStore.instances.length} (default: ${inst})`,
+    `- Global Java: ${javaSel}`,
+  ].join('\n')
+})
+
+function openBugReportUrl() {
+  const body = encodeURIComponent(
+    `### 问题描述 / Bug Description\n请简要描述遇到的问题与复现步骤：\n\n### 运行环境 / Environment\n${envSummaryText.value}\n\n### 日志附件 / Diagnostics\n（可在「设置 → 反馈」点击「导出脱敏诊断包 (.zip)」并拖入此处）\n`,
+  )
+  const title = encodeURIComponent(`[Bug] `)
+  void openFolder(`${REPO_URL}/issues/new?labels=bug&title=${title}&body=${body}`)
+}
+
+function openFeatureRequestUrl() {
+  const body = encodeURIComponent(
+    `### 功能建议 / Feature Request\n请描述希望增加或改进的功能：\n\n### 使用场景 / Motivation\n`,
+  )
+  const title = encodeURIComponent(`[Feature] `)
+  void openFolder(`${REPO_URL}/issues/new?labels=enhancement&title=${title}&body=${body}`)
+}
+
+async function copyEnvSummary() {
+  try {
+    await navigator.clipboard.writeText(envSummaryText.value)
+    copiedEnvSummary.value = true
+    pushToast('success', tr('已复制环境摘要，可直接粘贴到反馈页面', 'Copied environment summary to clipboard'))
+    setTimeout(() => (copiedEnvSummary.value = false), 2000)
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  }
+}
+
+async function exportFeedbackDiagnostics() {
+  exportingFeedbackBundle.value = true
+  try {
+    const picked = await save({
+      defaultPath: `wml-diagnostics-v${appStore.version}.zip`,
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
+    })
+    if (!picked) return
+    const out = await api.logExport(picked, appStore.selectedInstance ?? undefined)
+    pushToast('success', tr(`脱敏诊断包已导出：${out}`, `Exported diagnostic bundle: ${out}`))
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  } finally {
+    exportingFeedbackBundle.value = false
+  }
+}
+
+async function loadJava(forceRefresh = false) {
+  javaLoading.value = true
+  try {
+    const res = await api.javaList(forceRefresh)
+    defaultJavaSelection.value = res.default_selection ?? 'auto'
+    runtimes.value = Array.isArray(res.runtimes) ? res.runtimes : []
+    javaLoadedOnce.value = true
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  } finally {
+    javaLoading.value = false
+  }
+}
+
+async function installJava(major: string) {
+  javaInstalling.value = major
+  try {
+    const res = await api.javaAdd(major)
+    pushToast('success', tr(`已安装官方 Java ${res.version_name}`, `Installed Mojang Java ${res.version_name}`))
+    await loadJava(true)
+  } catch (err) {
+    const msg = extractErrorMessage(err)
+    if (!msg.toLowerCase().includes('cancelled')) {
+      pushToast('error', msg)
+    }
+  } finally {
+    javaInstalling.value = null
+  }
+}
+
+async function cancelJavaInstall() {
+  await api.taskCancel().catch(() => {})
+  javaInstalling.value = null
+}
+
+async function setDefaultJava(spec: string) {
+  try {
+    await api.javaUse(spec)
+    defaultJavaSelection.value = spec
+    defJavaSel.value = spec
+    await refreshBootstrap()
+    pushToast('success', tr(`默认 Java 已设为 ${spec}`, `Default Java set to ${spec}`))
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  }
+}
+
+async function removeJava(component: string) {
+  try {
+    await api.javaRemove(component)
+    pushToast('success', tr(`已移除托管运行时 ${component}`, `Removed managed runtime ${component}`))
+    await loadJava(true)
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  }
+}
+
+async function runDoctorCheck() {
+  doctorLoading.value = true
+  try {
+    doctorReport.value = await api.toolsDoctor()
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  } finally {
+    doctorLoading.value = false
+  }
+}
+
+function doctorLabel(id: string): string {
+  const map: Record<string, [string, string]> = {
+    config_dir: ['配置目录', 'Config Directory'],
+    data_dir: ['游戏数据目录', 'Game Data Directory'],
+    secrets_dir: ['加密凭据目录', 'Encrypted Secrets Directory'],
+    msa_client_id: ['Microsoft Client ID', 'Microsoft Client ID'],
+    java: ['Java 运行时探测', 'Java Runtime Detection'],
+    default_instance: ['默认启动实例', 'Default Instance'],
+  }
+  const pair = map[id]
+  return pair ? tr(pair[0], pair[1]) : id
+}
 
 const activeAccount = computed(
   () => appStore.accounts.find((a) => a.username === appStore.selectedAccount) ?? appStore.accounts[0] ?? null,
@@ -235,7 +407,11 @@ async function uploadSkin() {
   if (typeof picked !== 'string') return
   skinBusy.value = true
   try {
-    appStore.skinProfile = await api.skinUpload(picked, skinVariant.value)
+    const res = await api.skinUpload(picked, skinVariant.value)
+    setSkinProfile(res)
+    if (res.profile.active_skin?.variant) {
+      skinVariant.value = res.profile.active_skin.variant
+    }
     pushToast('success', tr('皮肤已上传并同步到官方账号！', 'Skin uploaded and applied!'))
   } catch (err) {
     pushToast('error', extractErrorMessage(err))
@@ -247,7 +423,11 @@ async function uploadSkin() {
 async function resetActiveSkin() {
   skinBusy.value = true
   try {
-    appStore.skinProfile = await api.skinReset()
+    const res = await api.skinReset()
+    setSkinProfile(res)
+    if (res.profile.active_skin?.variant) {
+      skinVariant.value = res.profile.active_skin.variant
+    }
     pushToast('success', tr('已重置为默认皮肤', 'Skin reset to default'))
   } catch (err) {
     pushToast('error', extractErrorMessage(err))
@@ -259,14 +439,15 @@ async function resetActiveSkin() {
 async function toggleCape(capeId: string, currentlyActive: boolean) {
   skinBusy.value = true
   try {
-    if (currentlyActive) {
-      await api.capeHide()
-      pushToast('info', tr('已隐藏披风', 'Cape hidden'))
-    } else {
-      await api.capeSet(capeId)
-      pushToast('success', tr('已切换正版披风', 'Active cape updated'))
-    }
-    await refreshSkinProfile()
+    const updatedProfile = currentlyActive ? await api.capeHide() : await api.capeSet(capeId)
+    setSkinProfile({
+      profile: updatedProfile,
+      active_skin_data_url: appStore.skinProfile?.active_skin_data_url,
+    })
+    pushToast(
+      currentlyActive ? 'info' : 'success',
+      currentlyActive ? tr('已隐藏披风', 'Cape hidden') : tr('已切换正版披风', 'Active cape updated'),
+    )
   } catch (err) {
     pushToast('error', extractErrorMessage(err))
   } finally {
@@ -294,12 +475,18 @@ async function importToWardrobe() {
 
 async function applyWardrobeSkin(id: string) {
   skinBusy.value = true
+  applyingWardrobeId.value = id
   try {
-    appStore.skinProfile = await api.wardrobeApply(id)
-    pushToast('success', tr('已从衣柜应用皮肤！', 'Applied skin from wardrobe!'))
+    const res = await api.wardrobeApply(id)
+    setSkinProfile(res)
+    if (res.profile.active_skin?.variant) {
+      skinVariant.value = res.profile.active_skin.variant
+    }
+    pushToast('success', tr('已从衣柜应用皮肤并刷新头像！', 'Applied skin from wardrobe!'))
   } catch (err) {
     pushToast('error', extractErrorMessage(err))
   } finally {
+    applyingWardrobeId.value = null
     skinBusy.value = false
   }
 }
@@ -342,37 +529,108 @@ async function saveDownloadConfig() {
 async function openFolder(path?: string) {
   if (!path) return
   try {
-    await api.openPath(path)
+    await api.openPath(path, true)
   } catch (err) {
     pushToast('error', extractErrorMessage(err))
   }
 }
 
-onMounted(async () => {
-  await loadWardrobe()
-  if (appStore.accounts.length > 0) {
-    await refreshSkinProfile()
+async function pickDefaultDataDir() {
+  const picked = await open({ directory: true, multiple: false })
+  if (typeof picked !== 'string') return
+  try {
+    await api.cfgSet('data_dir', picked)
+    await refreshBootstrap()
+    pushToast('success', tr(`默认游戏数据目录已修改为：${picked}`, `Default data directory set to: ${picked}`))
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  }
+}
+
+async function resetDefaultDataDir() {
+  try {
+    await api.cfgSet('data_dir', 'none')
+    await refreshBootstrap()
+    pushToast('info', tr('已恢复默认游戏数据目录', 'Restored default game data directory'))
+  } catch (err) {
+    pushToast('error', extractErrorMessage(err))
+  }
+}
+
+async function forceRefreshSkin() {
+  skinBusy.value = true
+  try {
+    await refreshSkinProfile(true)
     if (appStore.skinProfile?.profile.active_skin?.variant) {
       skinVariant.value = appStore.skinProfile.profile.active_skin.variant
     }
+    pushToast('success', tr('已从 Mojang 刷新最新皮肤与披风', 'Refreshed latest skin & capes'))
+  } finally {
+    skinBusy.value = false
+  }
+}
+
+watch(
+  () => appStore.settingsSubTab,
+  (tab) => {
+    if (tab === 'java') {
+      if (!javaLoadedOnce.value) loadJava(false)
+      if (!doctorReport.value) runDoctorCheck()
+    }
+  },
+  { immediate: true },
+)
+
+onMounted(async () => {
+  await loadWardrobe()
+  if (appStore.accounts.length > 0 && !appStore.skinProfile) {
+    await refreshSkinProfile(false)
+  }
+  if (appStore.skinProfile?.profile.active_skin?.variant) {
+    skinVariant.value = appStore.skinProfile.profile.active_skin.variant
   }
 })
 </script>
 
 <template>
   <div class="flex min-h-0 flex-1 flex-col gap-4">
-    <div class="card flex shrink-0 items-center justify-between px-4 py-3">
+    <div class="card flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-3">
       <div class="min-w-0">
-        <h1 class="glass-title text-lg">{{ tr('账号与设置', 'Account & Settings') }}</h1>
+        <h1 class="glass-title text-lg">{{ tr('设置', 'Settings') }}</h1>
         <p class="truncate text-xs text-muted">
-          {{ tr('壁纸与风格工坊 · 全局默认实例配置 · Microsoft 账号与 2D 皮肤 · 下载引擎', 'Appearance · Global instance defaults · Microsoft account & 2D skins · Downloads') }}
+          {{ tr('外观壁纸 · 账号与 2D 皮肤 · 全局游戏配置 · Java 与体检 · 反馈', 'Appearance · Account & Skins · Global Config · Java & Doctor · Feedback') }}
         </p>
+      </div>
+
+      <!-- Unified Settings Sub-Tabs -->
+      <div class="card-subtle inline-flex shrink-0 flex-wrap p-1">
+        <button
+          v-for="tab in [
+            { id: 'appearance', icon: Palette, label: tr('外观与壁纸', 'Appearance') },
+            { id: 'account', icon: User, label: tr('账号与皮肤', 'Account & Skins') },
+            { id: 'game', icon: SlidersHorizontal, label: tr('全局游戏设置', 'Game & Engine') },
+            { id: 'java', icon: Coffee, label: tr('Java 与体检', 'Java & Doctor') },
+            { id: 'feedback', icon: MessageSquare, label: tr('反馈', 'Feedback') },
+          ]"
+          :key="tab.id"
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition"
+          :class="
+            appStore.settingsSubTab === tab.id
+              ? 'pigment-pill-active shadow-sm'
+              : 'text-muted hover:text-[color:var(--text-primary)]'
+          "
+          @click="appStore.settingsSubTab = tab.id as SettingsSubTab"
+        >
+          <component :is="tab.icon" class="h-3.5 w-3.5" />
+          {{ tab.label }}
+        </button>
       </div>
     </div>
 
     <div class="scroll-stage min-h-0 flex-1 space-y-4 overflow-y-auto pr-1 pb-8">
       <!-- 1. Custom Background & 3 UI Style Modes Studio -->
-      <section class="card relief-surface p-5">
+      <section v-show="appStore.settingsSubTab === 'appearance'" class="card relief-surface p-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="flex items-center gap-2 text-sm font-semibold">
@@ -596,7 +854,7 @@ onMounted(async () => {
       </section>
 
       <!-- 2. Global Default Instance Settings (config.toml) -->
-      <section class="card space-y-4 p-5">
+      <section v-show="appStore.settingsSubTab === 'game'" class="card space-y-4 p-5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 class="flex items-center gap-2 text-sm font-semibold">
@@ -698,7 +956,7 @@ onMounted(async () => {
       </section>
 
       <!-- 3. Official Microsoft Accounts -->
-      <section class="card p-5">
+      <section v-show="appStore.settingsSubTab === 'account'" class="card p-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-sm font-semibold">{{ tr('官方 Microsoft 账号', 'Official Microsoft Accounts') }}</h2>
@@ -779,7 +1037,7 @@ onMounted(async () => {
       </section>
 
       <!-- 4. 2D Skin & Cape Studio -->
-      <section class="card p-5">
+      <section v-show="appStore.settingsSubTab === 'account'" class="card p-5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 class="text-sm font-semibold">{{ tr('2D 皮肤与正版披风', '2D Skin & Cape Studio') }}</h2>
@@ -791,7 +1049,7 @@ onMounted(async () => {
             v-if="activeAccount"
             class="btn-secondary text-xs"
             :disabled="skinBusy"
-            @click="refreshSkinProfile()"
+            @click="forceRefreshSkin()"
           >
             <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': skinBusy }" />
             {{ tr('刷新皮肤', 'Refresh') }}
@@ -899,8 +1157,21 @@ onMounted(async () => {
                   </div>
                 </div>
                 <div class="flex shrink-0 items-center gap-1.5">
-                  <button class="btn-secondary px-2.5 py-1 text-[11px]" :disabled="skinBusy" @click="applyWardrobeSkin(item.id)">
-                    {{ tr('应用', 'Apply') }}
+                  <span
+                    v-if="appStore.skinProfile?.active_skin_data_url && appStore.skinProfile.active_skin_data_url === item.data_url"
+                    class="pigment-secondary-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+                  >
+                    <Check class="h-3 w-3" />
+                    {{ tr('当前皮肤', 'Active') }}
+                  </span>
+                  <button
+                    v-else
+                    class="btn-secondary px-2.5 py-1 text-[11px]"
+                    :disabled="skinBusy"
+                    @click="applyWardrobeSkin(item.id)"
+                  >
+                    <Loader2 v-if="applyingWardrobeId === item.id" class="h-3 w-3 animate-spin" />
+                    {{ applyingWardrobeId === item.id ? tr('应用中...', 'Applying...') : tr('应用', 'Apply') }}
                   </button>
                   <button class="rounded-lg p-1 text-faint hover:bg-clay-500/15 hover:text-clay-600" @click="deleteWardrobeSkin(item.id)">
                     <Trash2 class="h-3.5 w-3.5" />
@@ -920,7 +1191,7 @@ onMounted(async () => {
       </section>
 
       <!-- 5. Language & Download Engine -->
-      <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+      <div v-show="appStore.settingsSubTab === 'game'" class="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <section class="card space-y-4 p-5">
           <h2 class="text-sm font-semibold">{{ tr('界面语言', 'Interface Language') }}</h2>
           <div class="grid grid-cols-3 gap-2">
@@ -980,9 +1251,30 @@ onMounted(async () => {
         </section>
       </div>
 
-      <!-- 6. Storage Directories -->
-      <section v-if="appStore.paths" class="card p-5">
-        <h2 class="mb-3 text-sm font-semibold">{{ tr('数据与配置目录', 'Storage Directories') }}</h2>
+      <!-- 6. Global Default Directories -->
+      <section v-if="appStore.paths" v-show="appStore.settingsSubTab === 'game'" class="card space-y-3 p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">{{ tr('默认文件夹管理（全局）', 'Default Directories (Global)') }}</h2>
+            <p class="mt-0.5 text-xs text-muted">
+              {{ tr('管理全局默认游戏数据目录；单个实例的独立文件夹可在「实例 → 概览与设置」中单独查看、打开与修改', 'Manage global default folders; per-instance folders can be viewed, opened, and customized inside each Instance') }}
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button class="btn-secondary text-xs" @click="pickDefaultDataDir">
+              <FolderOpen class="h-3.5 w-3.5 pigment-text" />
+              {{ tr('更改默认数据目录', 'Change Data Folder') }}
+            </button>
+            <button
+              v-if="appStore.config?.data_dir"
+              class="btn-secondary text-xs"
+              @click="resetDefaultDataDir"
+            >
+              <RotateCcw class="h-3.5 w-3.5" />
+              {{ tr('恢复默认目录', 'Reset Default') }}
+            </button>
+          </div>
+        </div>
         <div class="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5">
           <div
             v-for="item in [
@@ -1006,6 +1298,276 @@ onMounted(async () => {
           </div>
         </div>
       </section>
+      <!-- 7. Java Runtimes (Cached + Manual Refresh + Cancelable Download) & Environment Doctor -->
+      <template v-if="appStore.settingsSubTab === 'java'">
+        <section class="card space-y-4 p-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0">
+              <h2 class="flex items-center gap-2 text-sm font-semibold">
+                <Coffee class="h-4 w-4 pigment-text" />
+                {{ tr('Java 运行时管理（支持一键安装 Mojang 官方 Java）', 'Java Runtime Manager') }}
+              </h2>
+              <div class="mt-0.5 text-xs text-muted">
+                {{ tr('当前全局默认策略：', 'Global selection: ') }}
+                <span class="pigment-text font-mono font-semibold">{{ defaultJavaSelection }}</span>
+                <span class="ml-2 text-[11px] text-faint">
+                  {{ tr('（检测结果已缓存，安装新 JDK 后可点击右侧重新扫描）', '(Cached scan; click refresh after installing external JDKs)') }}
+                </span>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-for="ver in ['8', '17', '21', '25']"
+                :key="ver"
+                class="btn-secondary text-xs"
+                :disabled="javaInstalling !== null"
+                @click="installJava(ver)"
+              >
+                <Loader2 v-if="javaInstalling === ver" class="h-3.5 w-3.5 animate-spin pigment-text" />
+                <Download v-else class="h-3.5 w-3.5 pigment-secondary-text" />
+                Java {{ ver }}
+              </button>
+              <button
+                v-if="javaInstalling !== null"
+                class="btn-danger text-xs"
+                @click="cancelJavaInstall"
+              >
+                <Square class="h-3 w-3 fill-current" />
+                {{ tr('终止下载', 'Cancel') }}
+              </button>
+              <button class="btn-secondary text-xs" @click="setDefaultJava('auto')">
+                {{ tr('恢复 auto', 'Reset auto') }}
+              </button>
+              <button
+                class="btn-secondary px-2.5 text-xs"
+                :disabled="javaLoading"
+                :title="tr('重新扫描本机与托管 Java', 'Re-scan local & managed Java')"
+                @click="loadJava(true)"
+              >
+                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': javaLoading }" />
+                {{ tr('重新扫描', 'Rescan') }}
+              </button>
+            </div>
+          </div>
+
+          <div class="card-subtle divide-y divide-[color:var(--glass-border-outer)] overflow-hidden">
+            <div v-if="javaLoading && runtimes.length === 0" class="flex items-center justify-center gap-2 p-8 text-xs text-muted">
+              <Loader2 class="h-4 w-4 animate-spin pigment-text" />
+              {{ tr('正在扫描本机与托管 Java 运行时...', 'Scanning local & managed Java runtimes...') }}
+            </div>
+
+            <div
+              v-for="j in runtimes"
+              :key="j.path"
+              class="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-mono text-sm font-semibold">Java {{ j.major_version }}</span>
+                  <span
+                    class="rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase"
+                    :class="j.source === 'managed' ? 'pigment-secondary-pill' : 'pigment-pill'"
+                  >
+                    {{ j.source === 'managed' ? tr('WML 托管', 'Managed') : tr('本机系统', 'System') }}
+                  </span>
+                  <span v-if="j.component" class="font-mono text-[11px] text-faint">
+                    {{ j.component }}
+                  </span>
+                </div>
+                <div class="mt-0.5 truncate font-mono text-[11px] text-muted" :title="j.path">
+                  {{ j.path }}
+                </div>
+              </div>
+
+              <div class="flex shrink-0 items-center gap-2">
+                <button class="btn-secondary text-xs" @click="setDefaultJava(j.path)">
+                  {{ tr('设为默认', 'Use Default') }}
+                </button>
+                <button
+                  v-if="j.source === 'managed' && j.component"
+                  class="btn-danger px-2.5 py-1.5 text-xs"
+                  @click="removeJava(j.component)"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div v-if="!javaLoading && runtimes.length === 0" class="p-8 text-center text-xs text-muted">
+              {{ tr('未探测到可用 Java，请点击上方按钮安装官方 Java 运行时。', 'No Java runtimes detected. Install an official runtime above.') }}
+            </div>
+          </div>
+        </section>
+
+        <section class="card space-y-4 p-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div
+                class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                :class="doctorReport?.healthy ? 'pigment-secondary-pill' : 'pigment-accent-pill'"
+              >
+                <CheckCircle2 v-if="doctorReport?.healthy" class="h-5 w-5" />
+                <TriangleAlert v-else class="h-5 w-5" />
+              </div>
+              <div>
+                <div class="flex items-center gap-2 text-sm font-semibold">
+                  <Activity class="h-4 w-4 pigment-text" />
+                  {{
+                    doctorLoading && !doctorReport
+                      ? tr('正在运行环境体检...', 'Running diagnostics...')
+                      : doctorReport?.healthy
+                        ? tr('启动器环境健康', 'Launcher Environment Healthy')
+                        : tr('检测到需要关注的环境项', 'Some checks need attention')
+                  }}
+                </div>
+                <div v-if="doctorReport" class="mt-0.5 font-mono text-xs text-muted">
+                  PASS {{ doctorReport.passed }} · WARN {{ doctorReport.warnings }} · FAIL {{ doctorReport.failures }}
+                </div>
+              </div>
+            </div>
+            <button class="btn-secondary text-xs" :disabled="doctorLoading" @click="runDoctorCheck">
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': doctorLoading }" />
+              {{ tr('重新体检', 'Re-run') }}
+            </button>
+          </div>
+
+          <div v-if="doctorReport" class="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3">
+            <div
+              v-for="check in doctorReport.checks"
+              :key="check.id"
+              class="card-subtle flex items-start gap-3 p-3.5"
+            >
+              <CheckCircle2 v-if="check.status === 'pass'" class="mt-0.5 h-4 w-4 shrink-0 text-sage-500" />
+              <TriangleAlert v-else-if="check.status === 'warn'" class="mt-0.5 h-4 w-4 shrink-0 text-ochre-500" />
+              <XCircle v-else class="mt-0.5 h-4 w-4 shrink-0 text-clay-500" />
+              <div class="min-w-0 flex-1">
+                <div class="text-xs font-semibold">{{ doctorLabel(check.id) }}</div>
+                <div class="mt-1 break-all font-mono text-[11px] text-muted">
+                  {{ check.value }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <!-- 8. Feedback & Diagnostics Support -->
+      <template v-if="appStore.settingsSubTab === 'feedback'">
+        <section class="card relief-surface space-y-4 p-5">
+          <div>
+            <h2 class="flex items-center gap-2 text-sm font-semibold">
+              <MessageSquare class="h-4 w-4 pigment-text" />
+              {{ tr('问题反馈与功能建议', 'Feedback & Community Support') }}
+            </h2>
+            <p class="mt-0.5 text-xs text-muted">
+              {{ tr('遇到启动异常、界面 Bug 或有新功能想法，欢迎通过 GitHub 提交反馈，我们会优先跟进修复。', 'Report bugs, suggest new features, or browse release notes on GitHub.') }}
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <button
+              type="button"
+              class="card-subtle group flex items-start justify-between gap-3 p-4 text-left transition hover:border-[color:var(--pigment-primary-border)]"
+              @click="openBugReportUrl"
+            >
+              <div class="flex items-start gap-3">
+                <div class="mc-slot flex h-10 w-10 shrink-0 items-center justify-center text-clay-600">
+                  <Bug class="h-5 w-5" />
+                </div>
+                <div>
+                  <div class="text-sm font-semibold">{{ tr('提交 Bug 反馈', 'Report a Bug') }}</div>
+                  <div class="mt-0.5 text-xs text-muted">
+                    {{ tr('自动预填当前版本号与系统信息，直达 GitHub Issue 页面', 'Opens a pre-filled GitHub bug report with your WML version & platform') }}
+                  </div>
+                </div>
+              </div>
+              <ExternalLink class="mt-1 h-4 w-4 shrink-0 text-faint transition group-hover:translate-x-0.5" />
+            </button>
+
+            <button
+              type="button"
+              class="card-subtle group flex items-start justify-between gap-3 p-4 text-left transition hover:border-[color:var(--pigment-primary-border)]"
+              @click="openFeatureRequestUrl"
+            >
+              <div class="flex items-start gap-3">
+                <div class="mc-slot flex h-10 w-10 shrink-0 items-center justify-center text-ochre-600">
+                  <Lightbulb class="h-5 w-5" />
+                </div>
+                <div>
+                  <div class="text-sm font-semibold">{{ tr('功能建议与改进', 'Request a Feature') }}</div>
+                  <div class="mt-0.5 text-xs text-muted">
+                    {{ tr('分享你希望 WML 支持的新功能、UI 体验或模组管理优化', 'Share ideas for new features, UI improvements, or mod workflows') }}
+                  </div>
+                </div>
+              </div>
+              <ExternalLink class="mt-1 h-4 w-4 shrink-0 text-faint transition group-hover:translate-x-0.5" />
+            </button>
+
+            <button
+              type="button"
+              class="card-subtle group flex items-start justify-between gap-3 p-4 text-left transition hover:border-[color:var(--pigment-primary-border)]"
+              @click="openFolder(`${REPO_URL}/releases`)"
+            >
+              <div class="flex items-start gap-3">
+                <div class="mc-slot flex h-10 w-10 shrink-0 items-center justify-center pigment-secondary-text">
+                  <Tag class="h-5 w-5" />
+                </div>
+                <div>
+                  <div class="text-sm font-semibold">{{ tr('查看版本发布与更新日志', 'Releases & Changelog') }}</div>
+                  <div class="mt-0.5 text-xs text-muted">
+                    {{ tr(`当前运行版本 v${appStore.version}，前往查看最新 CLI / GUI 发布版`, `Running v${appStore.version} — check latest CLI & GUI releases`) }}
+                  </div>
+                </div>
+              </div>
+              <ExternalLink class="mt-1 h-4 w-4 shrink-0 text-faint transition group-hover:translate-x-0.5" />
+            </button>
+
+            <button
+              type="button"
+              class="card-subtle group flex items-start justify-between gap-3 p-4 text-left transition hover:border-[color:var(--pigment-primary-border)]"
+              @click="openFolder(REPO_URL)"
+            >
+              <div class="flex items-start gap-3">
+                <div class="mc-slot flex h-10 w-10 shrink-0 items-center justify-center pigment-text">
+                  <Sparkles class="h-5 w-5" />
+                </div>
+                <div>
+                  <div class="text-sm font-semibold">{{ tr('开源仓库主页', 'GitHub Repository') }}</div>
+                  <div class="mt-0.5 font-mono text-[11px] text-muted">
+                    github.com/WhiteBaiYi/wml
+                  </div>
+                </div>
+              </div>
+              <ExternalLink class="mt-1 h-4 w-4 shrink-0 text-faint transition group-hover:translate-x-0.5" />
+            </button>
+          </div>
+        </section>
+
+        <section class="card space-y-3.5 p-5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold">{{ tr('反馈附带诊断信息（已自动脱敏）', 'Diagnostic Info for Feedback (Sanitized)') }}</h2>
+              <p class="mt-0.5 text-xs text-muted">
+                {{ tr('不会包含任何登录令牌、密码或敏感凭据，提交 Bug 时附上可极大加快定位速度。', 'Contains zero tokens or secrets. Attaching this helps diagnose issues much faster.') }}
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button class="btn-secondary text-xs" @click="copyEnvSummary">
+                <Check v-if="copiedEnvSummary" class="h-3.5 w-3.5 text-sage-600" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                {{ copiedEnvSummary ? tr('已复制', 'Copied') : tr('复制环境摘要', 'Copy Summary') }}
+              </button>
+              <button class="btn-primary text-xs" :disabled="exportingFeedbackBundle" @click="exportFeedbackDiagnostics">
+                <Archive class="h-3.5 w-3.5" />
+                {{ exportingFeedbackBundle ? tr('导出中...', 'Exporting...') : tr('导出脱敏诊断包 (.zip)', 'Export Diagnostics (.zip)') }}
+              </button>
+            </div>
+          </div>
+
+          <pre class="card-subtle select-text overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-muted">{{ envSummaryText }}</pre>
+        </section>
+      </template>
     </div>
   </div>
 </template>

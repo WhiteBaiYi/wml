@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -19,21 +21,23 @@ use wml_core::cfg::{
 use wml_core::error::WmlError;
 use wml_core::inst::{
     add_content_packs, add_mods, add_server, backup_world, build_launch_plan, check_loader_upgrade,
-    ensure_version_files, export_mrpack, inspect_modpack, install_instance, install_modpack,
-    list_content_packs, list_installed_mods, list_loader_versions, list_servers, list_worlds,
-    remove_content_pack, remove_mod, remove_server, remove_world, run_minecraft_with_stop,
-    search_content_packs_page, search_modrinth_mods_page, set_content_pack_enabled,
-    set_mod_enabled, summarize_instance_content, sync_pending_mods, update_mods,
-    upgrade_instance_loader, user_downloads_dir, BuildLaunchOptions, ContentPackEntry,
-    ContentPackKind, InstallRequest, InstallState, Instance, InstanceContentCounts, LoaderKind,
-    LoaderUpgradeCheck, LoaderUpgradeOutcome, ManualCurseForgeMod, ModSearchPage,
-    ModpackInspection, ModpackInstallOptions, MrpackExportOptions, MrpackExportReport,
+    ensure_version_files, export_mrpack, force_kill_process_tree, inspect_modpack,
+    install_instance, install_modpack, list_content_packs, list_installed_mods,
+    list_loader_versions, list_servers, list_worlds, remove_content_pack, remove_mod,
+    remove_server, remove_world, run_minecraft_with_stop_and_pid, search_content_packs_page,
+    search_modrinth_mods_page, set_content_pack_enabled, set_mod_enabled,
+    summarize_instance_content, sync_pending_mods, update_mods, upgrade_instance_loader,
+    user_downloads_dir, BuildLaunchOptions, ContentPackEntry, ContentPackKind, InstallRequest,
+    InstallState, Instance, InstanceContentCounts, LoaderKind, LoaderUpgradeCheck,
+    LoaderUpgradeOutcome, ManualCurseForgeMod, ModSearchPage, ModpackInspection,
+    ModpackInstallOptions, MrpackExportOptions, MrpackExportReport, NativeLibMode,
     NativeLibOverride, PendingModsChecklist, PendingModsReport, RunOptions, ServerEntry,
     VersionFilter, VersionManifest, VersionMetadata, WorldInfo, PENDING_MODS_FILENAME,
 };
 use wml_core::java::{
-    discover_all_javas, install_official_java_runtime, remove_managed_runtime, resolve_java_smart,
-    DiscoveredJava, JavaResolveRequest, ManagedRuntimeRecord,
+    discover_all_javas, install_official_java_runtime, lookup_local_or_managed_java,
+    remove_managed_runtime, resolve_java_smart, DiscoveredJava, JavaResolveRequest,
+    LocalJavaLookup, ManagedRuntimeRecord,
 };
 use wml_core::log::bundle::{create_error_bundle, BundleInput};
 use wml_core::log::{clean_old_logs, list_logs, LogCleanReport, LogEntry};
@@ -46,6 +50,49 @@ use crate::state::{
 };
 
 type CmdResult<T> = std::result::Result<CoreResponse<T>, CoreError>;
+
+async fn run_cancellable<T, F>(state: &GuiState, fut: F) -> std::result::Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = wml_core::error::Result<T>> + Send + 'static,
+{
+    let handle = tokio::spawn(fut);
+    let abort_handle = handle.abort_handle();
+    if let Ok(mut slot) = state.active_download_task.lock() {
+        *slot = Some(abort_handle);
+    }
+    let res = handle.await;
+    if let Ok(mut slot) = state.active_download_task.lock() {
+        *slot = None;
+    }
+    match res {
+        Ok(inner) => inner.map_err(to_core_err),
+        Err(join_err) if join_err.is_cancelled() => Err(to_core_err(WmlError::Launch(
+            "Task cancelled by user".into(),
+        ))),
+        Err(join_err) => Err(to_core_err(WmlError::Launch(format!(
+            "Background task failed: {join_err}"
+        )))),
+    }
+}
+
+#[tauri::command]
+pub async fn task_cancel(app: AppHandle, state: State<'_, GuiState>) -> CmdResult<bool> {
+    let aborted = if let Ok(mut slot) = state.active_download_task.lock() {
+        if let Some(handle) = slot.take() {
+            handle.abort();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if aborted {
+        let _ = app.emit("wml://task-cancelled", ());
+    }
+    Ok(CoreResponse::ok("tools", "cancel", aborted))
+}
 
 // ── DTOs returned inside CoreResponse<T> ─────────────────────────────────────
 
@@ -122,9 +169,22 @@ pub struct InstSetPayload {
     pub min_memory_mb: Option<String>,
     pub extra_jvm_args: Option<String>,
     pub isolated: Option<bool>,
+    pub game_dir: Option<String>,
     pub window_width: Option<String>,
     pub window_height: Option<String>,
     pub fullscreen: Option<String>,
+    pub fullscreen_width: Option<String>,
+    pub fullscreen_height: Option<String>,
+    pub graphics_backend: Option<String>,
+    pub vulkan_validation: Option<bool>,
+    pub render_debug_labels: Option<bool>,
+    pub demo: Option<bool>,
+    pub disable_multiplayer: Option<bool>,
+    pub disable_chat: Option<bool>,
+    pub jfr_profile: Option<bool>,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<String>,
+    pub extra_game_args: Option<String>,
     pub lwjgl: Option<String>,
     pub openal: Option<String>,
     pub qp_world: Option<String>,
@@ -216,11 +276,40 @@ pub async fn cfg_set(
     Ok(CoreResponse::ok("cfg", "set", updated))
 }
 
+fn resolve_effective_game_dir(
+    inst: &Instance,
+    paths: &wml_core::cfg::StoragePaths,
+    config: &Config,
+) -> PathBuf {
+    let inst_cfg = InstanceConfig::load_if_exists(&inst.instance_config_path(paths))
+        .ok()
+        .flatten();
+    if let Some(custom) = inst_cfg.as_ref().and_then(|c| c.game_dir.clone()) {
+        if !custom.as_os_str().is_empty() {
+            return custom;
+        }
+    }
+    let inst_iso = inst_cfg
+        .as_ref()
+        .and_then(|c| c.isolated)
+        .unwrap_or(inst.isolated);
+    inst.game_dir(paths, inst_iso && config.isolate_versions)
+}
+
 #[tauri::command]
-pub async fn open_path_in_os(path: String) -> CmdResult<bool> {
+pub async fn open_path_in_os(path: String, create_if_missing: Option<bool>) -> CmdResult<bool> {
     let target = path.trim();
     if target.is_empty() {
         return Err(to_core_err(WmlError::Config("Path cannot be empty".into())));
+    }
+    if create_if_missing.unwrap_or(false)
+        && !target.starts_with("http://")
+        && !target.starts_with("https://")
+    {
+        let p = Path::new(target);
+        if !p.exists() {
+            fs::create_dir_all(p).map_err(|e| to_core_err(WmlError::io_path(p, e)))?;
+        }
     }
     spawn_os_open(target).map_err(|e| to_core_err(WmlError::Io(e)))?;
     Ok(CoreResponse::ok("tools", "open_path", true))
@@ -260,11 +349,13 @@ pub async fn inst_info(
         Some(&ovr),
         &config,
     );
-    let game_dir = if launch_cfg.isolate {
-        inst_dir.clone()
-    } else {
-        paths.data_dir.clone()
-    };
+    let game_dir = launch_cfg.game_dir.clone().unwrap_or_else(|| {
+        if launch_cfg.isolate {
+            inst_dir.clone()
+        } else {
+            paths.data_dir.clone()
+        }
+    });
     let content = summarize_instance_content(&game_dir, &inst_dir);
     let pending_mods = PendingModsChecklist::load(&inst_dir.join(PENDING_MODS_FILENAME))
         .map(|p| p.items.len())
@@ -327,68 +418,71 @@ pub async fn inst_add(
     let sink = TauriEventSink::new(app);
     let comment_locale = state.comment_locale(&config);
 
-    let src_path = Path::new(&payload.source);
-    let lower = payload.source.to_ascii_lowercase();
-    let is_modpack = src_path.is_file()
-        || lower.ends_with(".mrpack")
-        || lower.ends_with(".zip")
-        || lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".7z");
+    let cf_key = state.env.curseforge_api_key.clone();
+    let (instance, warnings) = run_cancellable(&state, async move {
+        let src_path = Path::new(&payload.source);
+        let lower = payload.source.to_ascii_lowercase();
+        let is_modpack = src_path.is_file()
+            || lower.ends_with(".mrpack")
+            || lower.ends_with(".zip")
+            || lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+            || lower.ends_with(".7z");
 
-    let (instance, warnings) = if is_modpack {
-        install_modpack(
-            &ModpackInstallOptions {
-                archive_path: src_path,
-                instance_name: payload.name.as_deref(),
-                aliases: &[],
-                into_instance: None,
-                select_after: payload.select_after.unwrap_or(true),
-                force: payload.force.unwrap_or(false),
-                java_override: payload.java.as_deref(),
-                curseforge_api_key: state.env.curseforge_api_key.as_deref(),
-                comment_locale,
-            },
-            &paths,
-            &config,
-            &mut launcher_state,
-            &mut registry,
-            &downloader,
-            &mirror,
-            &sink,
-        )
-        .await
-        .map_err(to_core_err)?
-    } else {
-        let loader = parse_loader(payload.loader.as_deref().unwrap_or("vanilla"));
-        let inst = install_instance(
-            &InstallRequest {
-                mc_version: &payload.source,
-                instance_name: payload.name.as_deref(),
-                aliases: &[],
-                loader,
-                loader_version: payload.loader_version.as_deref(),
-                isolated: payload.isolated.unwrap_or(true),
-                java_override: payload.java.as_deref(),
-                select_after: payload.select_after.unwrap_or(true),
-                force: payload.force.unwrap_or(false),
-                comment_locale,
-            },
-            &paths,
-            &config,
-            &mut launcher_state,
-            &mut registry,
-            &downloader,
-            &mirror,
-            &sink,
-        )
-        .await
-        .map_err(to_core_err)?;
-        (inst, Vec::new())
-    };
+        if is_modpack {
+            install_modpack(
+                &ModpackInstallOptions {
+                    archive_path: src_path,
+                    instance_name: payload.name.as_deref(),
+                    aliases: &[],
+                    into_instance: None,
+                    select_after: payload.select_after.unwrap_or(true),
+                    force: payload.force.unwrap_or(false),
+                    java_override: payload.java.as_deref(),
+                    curseforge_api_key: cf_key.as_deref(),
+                    comment_locale,
+                },
+                &paths,
+                &config,
+                &mut launcher_state,
+                &mut registry,
+                &downloader,
+                &mirror,
+                &sink,
+            )
+            .await
+        } else {
+            let loader = parse_loader(payload.loader.as_deref().unwrap_or("vanilla"));
+            let inst = install_instance(
+                &InstallRequest {
+                    mc_version: &payload.source,
+                    instance_name: payload.name.as_deref(),
+                    aliases: &[],
+                    loader,
+                    loader_version: payload.loader_version.as_deref(),
+                    isolated: payload.isolated.unwrap_or(true),
+                    java_override: payload.java.as_deref(),
+                    select_after: payload.select_after.unwrap_or(true),
+                    force: payload.force.unwrap_or(false),
+                    comment_locale,
+                },
+                &paths,
+                &config,
+                &mut launcher_state,
+                &mut registry,
+                &downloader,
+                &mirror,
+                &sink,
+            )
+            .await?;
+            Ok((inst, Vec::new()))
+        }
+    })
+    .await?;
 
+    let (_, paths_after, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let pending_mods = PendingModsChecklist::load(
-        &instance.instance_dir(&paths).join(PENDING_MODS_FILENAME),
+        &instance.instance_dir(&paths_after).join(PENDING_MODS_FILENAME),
     )
     .map(|p| p.items)
     .unwrap_or_default();
@@ -474,6 +568,14 @@ pub async fn inst_set(
             .map_err(to_core_err)?,
         extra_jvm_args: payload.extra_jvm_args.as_deref().map(parse_inh_args),
         isolated: payload.isolated,
+        game_dir: payload.game_dir.as_deref().map(|raw| {
+            let t = raw.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("inherit") || t.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(PathBuf::from(t))
+            }
+        }),
         window_width: payload
             .window_width
             .as_deref()
@@ -492,6 +594,48 @@ pub async fn inst_set(
             .map(|v| parse_inh_bool("fullscreen", v))
             .transpose()
             .map_err(to_core_err)?,
+        fullscreen_width: payload
+            .fullscreen_width
+            .as_deref()
+            .map(|v| parse_inh_u32("fullscreen_width", v))
+            .transpose()
+            .map_err(to_core_err)?,
+        fullscreen_height: payload
+            .fullscreen_height
+            .as_deref()
+            .map(|v| parse_inh_u32("fullscreen_height", v))
+            .transpose()
+            .map_err(to_core_err)?,
+        graphics_backend: payload.graphics_backend.as_deref().map(|v| {
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("default") || t.eq_ignore_ascii_case("inherit") {
+                None
+            } else {
+                Some(t.to_ascii_lowercase())
+            }
+        }),
+        vulkan_validation: payload.vulkan_validation.map(Some),
+        render_debug_labels: payload.render_debug_labels.map(Some),
+        demo: payload.demo.map(Some),
+        disable_multiplayer: payload.disable_multiplayer.map(Some),
+        disable_chat: payload.disable_chat.map(Some),
+        jfr_profile: payload.jfr_profile.map(Some),
+        proxy_host: payload.proxy_host.as_deref().map(parse_nullable),
+        proxy_port: payload
+            .proxy_port
+            .as_deref()
+            .map(|v| {
+                let parsed = parse_inh_u32("proxy_port", v)?;
+                parsed
+                    .map(|p| {
+                        u16::try_from(p)
+                            .map_err(|_| WmlError::Config("proxy_port must be between 1 and 65535".into()))
+                    })
+                    .transpose()
+            })
+            .transpose()
+            .map_err(to_core_err)?,
+        extra_game_args: payload.extra_game_args.as_deref().map(parse_inh_args),
         native_libs,
         quick_play,
     };
@@ -504,6 +648,24 @@ pub async fn inst_set(
         state.comment_locale(&config),
     )
     .map_err(to_core_err)?;
+
+    // Synchronize Minecraft 26.4+ preferredGraphicsBackend in options.txt immediately when graphics_backend changes.
+    if patch.graphics_backend.is_some()
+        && wml_core::launch::is_mc_version_at_least_26_4(&inst.minecraft_version)
+    {
+        let eff_game_dir = updated.game_dir.clone().unwrap_or_else(|| {
+            let eff_iso = updated.isolated.unwrap_or(inst.isolated) && config.isolate_versions;
+            if eff_iso {
+                inst.instance_dir(&paths)
+            } else {
+                paths.data_dir.clone()
+            }
+        });
+        let _ = wml_core::launch::apply_graphics_backend_to_options_txt(
+            &eff_game_dir,
+            updated.graphics_backend.as_deref(),
+        );
+    }
 
     if let Ok(entry) = reg.get_mut(&inst.name) {
         if let Some(iso) = patch.isolated {
@@ -681,12 +843,276 @@ pub async fn inst_search_versions(
     Ok(CoreResponse::ok("inst", "search", out))
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchPreflightIssue {
+    pub code: String,
+    pub severity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_java_major: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found_java_major: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_java_component: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_mods_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchPreflightReport {
+    pub ok: bool,
+    pub instance_name: String,
+    pub minecraft_version: String,
+    pub loader: String,
+    pub required_java_major: u32,
+    pub issues: Vec<LaunchPreflightIssue>,
+}
+
+#[tauri::command]
+pub async fn inst_preflight(
+    target: String,
+    state: State<'_, GuiState>,
+) -> CmdResult<LaunchPreflightReport> {
+    let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
+    let launcher_state = state.load_state(&paths).map_err(to_core_err)?;
+    let reg = state.load_registry(&paths).map_err(to_core_err)?;
+    let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
+
+    let mut issues = Vec::new();
+    let mut required_java_major = 21u32;
+
+    if inst.state != InstallState::Ready {
+        issues.push(LaunchPreflightIssue {
+            code: "instance_not_ready".into(),
+            severity: "blocking".into(),
+            required_java_major: None,
+            found_java_major: None,
+            suggested_java_component: None,
+            pending_mods_count: None,
+            max_memory_mb: None,
+            detail: Some(inst.state.to_string()),
+        });
+    }
+
+    // 1. Account check
+    let accounts = state.accounts.list_summaries().unwrap_or_default();
+    let has_account = launcher_state
+        .selected_account
+        .as_deref()
+        .is_some_and(|sel| accounts.iter().any(|a| a.username == sel))
+        || !accounts.is_empty();
+    if !has_account {
+        issues.push(LaunchPreflightIssue {
+            code: "no_account".into(),
+            severity: "blocking".into(),
+            required_java_major: None,
+            found_java_major: None,
+            suggested_java_component: None,
+            pending_mods_count: None,
+            max_memory_mb: None,
+            detail: None,
+        });
+    }
+
+    let inst_cfg = InstanceConfig::load_if_exists(&inst.instance_config_path(&paths))
+        .map_err(to_core_err)?;
+    let ovr = inst_cfg.as_ref().map(InstanceConfig::to_overrides);
+    let launch_cfg = LaunchConfig::resolve(
+        &LaunchCliOverrides::default(),
+        &state.env,
+        &inst,
+        ovr.as_ref(),
+        &config,
+    );
+
+    // 2. Version metadata & Java compatibility check
+    if let Ok(version) = VersionMetadata::load_file(&inst.version_json_path(&paths)) {
+        required_java_major = version.required_java_major();
+        let required_comp = version
+            .java_version
+            .as_ref()
+            .map(|j| j.component.as_str())
+            .filter(|s| !s.trim().is_empty());
+
+        match lookup_local_or_managed_java(
+            &launch_cfg.java_preference,
+            required_java_major,
+            required_comp,
+            &paths,
+        ) {
+            Ok(LocalJavaLookup::Exact(rt)) => {
+                if rt.major_version < required_java_major {
+                    issues.push(LaunchPreflightIssue {
+                        code: "java_too_old".into(),
+                        severity: "blocking".into(),
+                        required_java_major: Some(required_java_major),
+                        found_java_major: Some(rt.major_version),
+                        suggested_java_component: Some(
+                            required_comp
+                                .unwrap_or_else(|| wml_core::java::component_for_major(required_java_major))
+                                .to_string(),
+                        ),
+                        pending_mods_count: None,
+                        max_memory_mb: None,
+                        detail: Some(rt.path.display().to_string()),
+                    });
+                }
+            }
+            Ok(LocalJavaLookup::CompatibleFallback {
+                runtime,
+                target_major,
+                suggested_component,
+            }) => {
+                if runtime.major_version < target_major {
+                    issues.push(LaunchPreflightIssue {
+                        code: "java_too_old".into(),
+                        severity: "blocking".into(),
+                        required_java_major: Some(target_major),
+                        found_java_major: Some(runtime.major_version),
+                        suggested_java_component: Some(suggested_component),
+                        pending_mods_count: None,
+                        max_memory_mb: None,
+                        detail: Some(runtime.path.display().to_string()),
+                    });
+                }
+            }
+            Ok(LocalJavaLookup::Missing {
+                target_major,
+                suggested_component,
+            }) => {
+                issues.push(LaunchPreflightIssue {
+                    code: "java_missing".into(),
+                    severity: "blocking".into(),
+                    required_java_major: Some(target_major),
+                    found_java_major: None,
+                    suggested_java_component: Some(suggested_component),
+                    pending_mods_count: None,
+                    max_memory_mb: None,
+                    detail: None,
+                });
+            }
+            Err(err) => {
+                issues.push(LaunchPreflightIssue {
+                    code: "java_missing".into(),
+                    severity: "blocking".into(),
+                    required_java_major: Some(required_java_major),
+                    found_java_major: None,
+                    suggested_java_component: Some(
+                        wml_core::java::component_for_major(required_java_major).to_string(),
+                    ),
+                    pending_mods_count: None,
+                    max_memory_mb: None,
+                    detail: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    // 3. Pending restricted CurseForge mods
+    let pending_count = PendingModsChecklist::load(
+        &inst.instance_dir(&paths).join(PENDING_MODS_FILENAME),
+    )
+    .map(|p| p.items.len())
+    .unwrap_or(0);
+    if pending_count > 0 {
+        issues.push(LaunchPreflightIssue {
+            code: "pending_curseforge_mods".into(),
+            severity: "warning".into(),
+            required_java_major: None,
+            found_java_major: None,
+            suggested_java_component: None,
+            pending_mods_count: Some(pending_count),
+            max_memory_mb: None,
+            detail: None,
+        });
+    }
+
+    // 4. Memory sanity check (modded instance with < 1024 MiB or min > max)
+    if (inst.loader != LoaderKind::Vanilla && launch_cfg.max_memory_mb < 1024)
+        || launch_cfg.min_memory_mb > launch_cfg.max_memory_mb
+    {
+        issues.push(LaunchPreflightIssue {
+            code: "low_memory".into(),
+            severity: "warning".into(),
+            required_java_major: None,
+            found_java_major: None,
+            suggested_java_component: None,
+            pending_mods_count: None,
+            max_memory_mb: Some(launch_cfg.max_memory_mb),
+            detail: Some(format!(
+                "Xms={} MiB, Xmx={} MiB",
+                launch_cfg.min_memory_mb, launch_cfg.max_memory_mb
+            )),
+        });
+    }
+
+    // 5. Custom native library path existence check
+    if launch_cfg.native_libs.lwjgl == NativeLibMode::Custom {
+        let missing = launch_cfg
+            .native_libs
+            .lwjgl_path
+            .as_ref()
+            .map(|p| !p.exists())
+            .unwrap_or(true);
+        if missing {
+            issues.push(LaunchPreflightIssue {
+                code: "invalid_native_lib".into(),
+                severity: "blocking".into(),
+                required_java_major: None,
+                found_java_major: None,
+                suggested_java_component: None,
+                pending_mods_count: None,
+                max_memory_mb: None,
+                detail: Some("LWJGL".into()),
+            });
+        }
+    }
+    if launch_cfg.native_libs.openal == NativeLibMode::Custom {
+        let missing = launch_cfg
+            .native_libs
+            .openal_path
+            .as_ref()
+            .map(|p| !p.exists())
+            .unwrap_or(true);
+        if missing {
+            issues.push(LaunchPreflightIssue {
+                code: "invalid_native_lib".into(),
+                severity: "blocking".into(),
+                required_java_major: None,
+                found_java_major: None,
+                suggested_java_component: None,
+                pending_mods_count: None,
+                max_memory_mb: None,
+                detail: Some("OpenAL".into()),
+            });
+        }
+    }
+
+    Ok(CoreResponse::ok(
+        "inst",
+        "preflight",
+        LaunchPreflightReport {
+            ok: issues.is_empty(),
+            instance_name: inst.name,
+            minecraft_version: inst.minecraft_version,
+            loader: inst.loader.to_string(),
+            required_java_major,
+            issues,
+        },
+    ))
+}
+
 #[tauri::command]
 pub async fn inst_launch(
     target: String,
+    allow_incompatible_java: Option<bool>,
     app: AppHandle,
     state: State<'_, GuiState>,
 ) -> CmdResult<RunningGameSnapshot> {
+    let allow_incompat = allow_incompatible_java.unwrap_or(false);
     let (config, paths, resolved) = state.load_config_and_paths().map_err(to_core_err)?;
     let launcher_state = state.load_state(&paths).map_err(to_core_err)?;
     let mut reg = state.load_registry(&paths).map_err(to_core_err)?;
@@ -697,6 +1123,8 @@ pub async fn inst_launch(
             inst.name, inst.state
         ))));
     }
+
+    let child_pid = Arc::new(AtomicU32::new(0));
 
     // Reserve launch slot atomically BEFORE Java/asset downloads so concurrent Launch clicks cannot race.
     {
@@ -710,6 +1138,7 @@ pub async fn inst_launch(
         *guard = Some(RunningGameHandle {
             instance_name: inst.name.clone(),
             stop_tx: None,
+            child_pid: child_pid.clone(),
         });
     }
 
@@ -759,11 +1188,35 @@ pub async fn inst_launch(
         })
         .await?;
 
-        let game_dir = if launch_cfg.isolate {
-            inst.instance_dir(&paths)
-        } else {
-            paths.data_dir.clone()
-        };
+        if !allow_incompat && java.major_version < required_java {
+            return Err(WmlError::InvalidJava {
+                path: java.path.clone(),
+                reason: format!(
+                    "Minecraft {} requires Java {}, but only Java {} was found ({}). Install official Java {} in Tools -> Java or enable auto-download.",
+                    inst.minecraft_version,
+                    required_java,
+                    java.major_version,
+                    java.path.display(),
+                    required_java
+                ),
+            });
+        }
+
+        let game_dir = launch_cfg.game_dir.clone().unwrap_or_else(|| {
+            if launch_cfg.isolate {
+                inst.instance_dir(&paths)
+            } else {
+                paths.data_dir.clone()
+            }
+        });
+        if wml_core::launch::is_mc_version_at_least_26_4(&inst.minecraft_version)
+            && launch_cfg.graphics_backend.is_some()
+        {
+            let _ = wml_core::launch::apply_graphics_backend_to_options_txt(
+                &game_dir,
+                launch_cfg.graphics_backend.as_deref(),
+            );
+        }
         ensure_version_files(
             &version,
             &inst.minecraft_version,
@@ -817,6 +1270,7 @@ pub async fn inst_launch(
         *guard = Some(RunningGameHandle {
             instance_name: inst.name.clone(),
             stop_tx: Some(stop_tx),
+            child_pid: child_pid.clone(),
         });
     }
 
@@ -835,10 +1289,11 @@ pub async fn inst_launch(
     let running_arc = state.running_game.clone();
     let log_session = state.log_session.clone();
     let app_bg = app.clone();
+    let pid_bg = child_pid.clone();
 
     tokio::spawn(async move {
         let sink_bg = TauriEventSink::new(app_bg.clone());
-        let res = run_minecraft_with_stop(
+        let res = run_minecraft_with_stop_and_pid(
             &RunOptions {
                 instance: &inst,
                 java: &java,
@@ -849,6 +1304,7 @@ pub async fn inst_launch(
                 sink: &sink_bg,
             },
             Some(stop_rx),
+            Some(pid_bg),
         )
         .await;
 
@@ -904,14 +1360,27 @@ pub async fn inst_launch(
 
 #[tauri::command]
 pub async fn inst_stop(state: State<'_, GuiState>) -> CmdResult<bool> {
-    let mut guard = state.running_game.lock().await;
-    if let Some(handle) = guard.as_mut() {
-        if let Some(tx) = handle.stop_tx.take() {
-            let _ = tx.send(());
-            return Ok(CoreResponse::ok("inst", "stop", true));
+    let (tx_opt, pid) = {
+        let mut guard = state.running_game.lock().await;
+        if let Some(handle) = guard.as_mut() {
+            let pid = handle.child_pid.load(Ordering::SeqCst);
+            (handle.stop_tx.take(), pid)
+        } else {
+            (None, 0)
         }
+    };
+
+    let mut acted = false;
+    if let Some(tx) = tx_opt {
+        let _ = tx.send(());
+        acted = true;
     }
-    Ok(CoreResponse::ok("inst", "stop", false))
+    if pid != 0 {
+        // Kill entire Java/Minecraft process tree immediately on a blocking thread
+        let _ = tokio::task::spawn_blocking(move || force_kill_process_tree(pid)).await;
+        acted = true;
+    }
+    Ok(CoreResponse::ok("inst", "stop", acted))
 }
 
 // ── Mods, Worlds, Servers, Resource Packs & Shaders ──────────────────────────
@@ -921,7 +1390,7 @@ pub async fn mod_list(target: String, state: State<'_, GuiState>) -> CmdResult<M
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let game_dir = inst.game_dir(&paths, config.isolate_versions);
+    let game_dir = resolve_effective_game_dir(&inst, &paths, &config);
     let inst_dir = inst.instance_dir(&paths);
     let mods = list_installed_mods(&game_dir.join("mods"), &inst_dir.join("mods-meta.json"))
         .map_err(to_core_err)?;
@@ -972,23 +1441,20 @@ pub async fn mod_add(
     app: AppHandle,
     state: State<'_, GuiState>,
 ) -> CmdResult<wml_core::inst::AddModOutcome> {
+    let _guard = state.write_lock.lock().await;
     let (config, paths, resolved) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let game_dir = inst.game_dir(&paths, config.isolate_versions);
+    let game_dir = resolve_effective_game_dir(&inst, &paths, &config);
     let dl = state.downloader(&resolved).map_err(to_core_err)?;
     let sink = TauriEventSink::new(app);
-    let outcome = add_mods(
-        &mods,
-        &inst,
-        &game_dir.join("mods"),
-        &inst.instance_dir(&paths).join("mods-meta.json"),
-        install_deps.unwrap_or(true),
-        &dl,
-        &sink,
-    )
-    .await
-    .map_err(to_core_err)?;
+    let mods_dir = game_dir.join("mods");
+    let meta_path = inst.instance_dir(&paths).join("mods-meta.json");
+    let with_deps = install_deps.unwrap_or(true);
+    let outcome = run_cancellable(&state, async move {
+        add_mods(&mods, &inst, &mods_dir, &meta_path, with_deps, &dl, &sink).await
+    })
+    .await?;
     Ok(CoreResponse::ok("inst", "mod.add", outcome))
 }
 
@@ -1003,7 +1469,7 @@ pub async fn mod_update(
     let (config, paths, resolved) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let game_dir = inst.game_dir(&paths, config.isolate_versions);
+    let game_dir = resolve_effective_game_dir(&inst, &paths, &config);
     let dl = state.downloader(&resolved).map_err(to_core_err)?;
     let sink = TauriEventSink::new(app);
     let statuses = update_mods(
@@ -1030,7 +1496,7 @@ pub async fn mod_toggle(
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let game_dir = inst.game_dir(&paths, config.isolate_versions);
+    let game_dir = resolve_effective_game_dir(&inst, &paths, &config);
     let updated = set_mod_enabled(
         &name,
         enabled,
@@ -1050,7 +1516,7 @@ pub async fn mod_remove(
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let game_dir = inst.game_dir(&paths, config.isolate_versions);
+    let game_dir = resolve_effective_game_dir(&inst, &paths, &config);
     let removed = remove_mod(
         &name,
         &game_dir.join("mods"),
@@ -1069,7 +1535,7 @@ pub async fn mod_pending_sync(
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let game_dir = inst.game_dir(&paths, config.isolate_versions);
+    let game_dir = resolve_effective_game_dir(&inst, &paths, &config);
     let pending_path = inst.instance_dir(&paths).join(PENDING_MODS_FILENAME);
     let mut checklist = PendingModsChecklist::load(&pending_path).map_err(to_core_err)?;
     let mut scan_dirs = Vec::new();
@@ -1093,7 +1559,7 @@ pub async fn world_list(target: String, state: State<'_, GuiState>) -> CmdResult
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let worlds = list_worlds(&inst.game_dir(&paths, config.isolate_versions)).map_err(to_core_err)?;
+    let worlds = list_worlds(&resolve_effective_game_dir(&inst, &paths, &config)).map_err(to_core_err)?;
     Ok(CoreResponse::ok("inst", "world.list", worlds))
 }
 
@@ -1109,7 +1575,7 @@ pub async fn world_export(
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
     let out_ref = output_path.as_deref().map(Path::new);
     let (_, dest) = backup_world(
-        &inst.game_dir(&paths, config.isolate_versions),
+        &resolve_effective_game_dir(&inst, &paths, &config),
         &inst.instance_dir(&paths),
         &world,
         out_ref,
@@ -1128,7 +1594,7 @@ pub async fn world_remove(
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
     let removed =
-        remove_world(&inst.game_dir(&paths, config.isolate_versions), &world).map_err(to_core_err)?;
+        remove_world(&resolve_effective_game_dir(&inst, &paths, &config), &world).map_err(to_core_err)?;
     Ok(CoreResponse::ok("inst", "world.remove", removed))
 }
 
@@ -1141,7 +1607,7 @@ pub async fn server_list(
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
     let servers =
-        list_servers(&inst.game_dir(&paths, config.isolate_versions)).map_err(to_core_err)?;
+        list_servers(&resolve_effective_game_dir(&inst, &paths, &config)).map_err(to_core_err)?;
     Ok(CoreResponse::ok("inst", "server.list", servers))
 }
 
@@ -1162,7 +1628,7 @@ pub async fn server_add(
         _ => None,
     };
     let entry = add_server(
-        &inst.game_dir(&paths, config.isolate_versions),
+        &resolve_effective_game_dir(&inst, &paths, &config),
         &name,
         &address,
         accept,
@@ -1180,7 +1646,7 @@ pub async fn server_remove(
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
-    let removed = remove_server(&inst.game_dir(&paths, config.isolate_versions), &query)
+    let removed = remove_server(&resolve_effective_game_dir(&inst, &paths, &config), &query)
         .map_err(to_core_err)?;
     Ok(CoreResponse::ok("inst", "server.remove", removed))
 }
@@ -1197,7 +1663,7 @@ pub async fn pack_list(
     let pack_kind = parse_pack_kind(&kind);
     let list = list_content_packs(
         pack_kind,
-        &inst.game_dir(&paths, config.isolate_versions),
+        &resolve_effective_game_dir(&inst, &paths, &config),
         &inst.instance_dir(&paths),
     )
     .map_err(to_core_err)?;
@@ -1238,22 +1704,20 @@ pub async fn pack_add(
     app: AppHandle,
     state: State<'_, GuiState>,
 ) -> CmdResult<wml_core::inst::AddContentPacksOutcome> {
+    let _guard = state.write_lock.lock().await;
     let (config, paths, resolved) = state.load_config_and_paths().map_err(to_core_err)?;
     let reg = state.load_registry(&paths).map_err(to_core_err)?;
     let inst = reg.resolve(&target).map_err(to_core_err)?.clone();
     let dl = state.downloader(&resolved).map_err(to_core_err)?;
     let sink = TauriEventSink::new(app);
-    let outcome = add_content_packs(
-        parse_pack_kind(&kind),
-        &packs,
-        &inst.minecraft_version,
-        &inst.game_dir(&paths, config.isolate_versions),
-        &inst.instance_dir(&paths),
-        &dl,
-        &sink,
-    )
-    .await
-    .map_err(to_core_err)?;
+    let pack_kind = parse_pack_kind(&kind);
+    let game_dir = resolve_effective_game_dir(&inst, &paths, &config);
+    let inst_dir = inst.instance_dir(&paths);
+    let mc_ver = inst.minecraft_version.clone();
+    let outcome = run_cancellable(&state, async move {
+        add_content_packs(pack_kind, &packs, &mc_ver, &game_dir, &inst_dir, &dl, &sink).await
+    })
+    .await?;
     Ok(CoreResponse::ok("inst", "pack.add", outcome))
 }
 
@@ -1272,7 +1736,7 @@ pub async fn pack_toggle(
         parse_pack_kind(&kind),
         &name,
         enabled,
-        &inst.game_dir(&paths, config.isolate_versions),
+        &resolve_effective_game_dir(&inst, &paths, &config),
         &inst.instance_dir(&paths),
     )
     .map_err(to_core_err)?;
@@ -1292,7 +1756,7 @@ pub async fn pack_remove(
     let removed = remove_content_pack(
         parse_pack_kind(&kind),
         &name,
-        &inst.game_dir(&paths, config.isolate_versions),
+        &resolve_effective_game_dir(&inst, &paths, &config),
         &inst.instance_dir(&paths),
     )
     .map_err(to_core_err)?;
@@ -1398,8 +1862,20 @@ pub async fn auth_refresh(account: Option<String>, state: State<'_, GuiState>) -
     Ok(CoreResponse::ok("auth", "update", refreshed.username))
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedSkinProfileDisk {
+    fetched_at_unix: i64,
+    profile: MinecraftSkinProfile,
+}
+
+const AVATAR_CACHE_TTL_SECS: i64 = 6 * 3600;
+
 #[tauri::command]
-pub async fn skin_profile(state: State<'_, GuiState>) -> CmdResult<SkinProfileData> {
+pub async fn skin_profile(
+    force_refresh: Option<bool>,
+    state: State<'_, GuiState>,
+) -> CmdResult<SkinProfileData> {
+    let force = force_refresh.unwrap_or(false);
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let launcher_state = state.load_state(&paths).map_err(to_core_err)?;
 
@@ -1417,23 +1893,59 @@ pub async fn skin_profile(state: State<'_, GuiState>) -> CmdResult<SkinProfileDa
         .cloned()
         .ok_or_else(|| to_core_err(WmlError::AuthenticationRequired))?;
 
-    // 1. Prefer authenticated Minecraft Services profile (includes full cape inventory),
-    // 2. Seamlessly fall back to official public Mojang SessionServer by UUID so the 2D skin head ALWAYS works!
-    let profile = match state.ensure_valid_account(&config, &launcher_state).await {
-        Ok(acc) => match fetch_skin_profile(&acc.access_token).await {
-            Ok(p) => p,
-            Err(_) => fetch_public_skin_profile_by_uuid(&summary.uuid)
-                .await
-                .map_err(to_core_err)?,
-        },
-        Err(_) => fetch_public_skin_profile_by_uuid(&summary.uuid)
-            .await
-            .map_err(to_core_err)?,
-    };
-
     let avatar_cache_dir = paths.cache_dir.join("avatars");
     let clean_uuid: String = summary.uuid.chars().filter(|c| *c != '-').collect();
-    let cache_file = avatar_cache_dir.join(format!("{clean_uuid}.png"));
+    let cache_png = avatar_cache_dir.join(format!("{clean_uuid}.png"));
+    let cache_meta = avatar_cache_dir.join(format!("{clean_uuid}.json"));
+    let now_unix = chrono::Utc::now().timestamp();
+
+    let cached_disk: Option<(CachedSkinProfileDisk, Option<String>)> = fs::read_to_string(&cache_meta)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<CachedSkinProfileDisk>(&raw).ok())
+        .map(|meta| (meta, read_cached_avatar_data_url(&cache_png)));
+
+    // 0. Fast-path: return local cache immediately when fresh (< 6h) and not force-refreshing!
+    if !force {
+        if let Some((meta, Some(data_url))) = &cached_disk {
+            if now_unix.saturating_sub(meta.fetched_at_unix) < AVATAR_CACHE_TTL_SECS {
+                return Ok(CoreResponse::ok(
+                    "auth",
+                    "skin.profile",
+                    SkinProfileData {
+                        profile: meta.profile.clone(),
+                        active_skin_data_url: Some(data_url.clone()),
+                    },
+                ));
+            }
+        }
+    }
+
+    // 1. Fetch live profile (prefer authenticated Minecraft Services for full cape inventory, fallback to SessionServer)
+    let live_profile_res = match state.ensure_valid_account(&config, &launcher_state).await {
+        Ok(acc) => match fetch_skin_profile(&acc.access_token).await {
+            Ok(p) => Ok(p),
+            Err(_) => fetch_public_skin_profile_by_uuid(&summary.uuid).await,
+        },
+        Err(_) => fetch_public_skin_profile_by_uuid(&summary.uuid).await,
+    };
+
+    let profile = match live_profile_res {
+        Ok(p) => p,
+        Err(err) => {
+            // Network unavailable: gracefully fall back to cached profile + cached PNG!
+            if let Some((meta, cached_url)) = cached_disk {
+                return Ok(CoreResponse::ok(
+                    "auth",
+                    "skin.profile",
+                    SkinProfileData {
+                        profile: meta.profile,
+                        active_skin_data_url: cached_url,
+                    },
+                ));
+            }
+            return Err(to_core_err(err));
+        }
+    };
 
     let active_skin_data_url = match profile.active_skin.as_ref() {
         Some(s) => match fetch_texture_data_url(&s.url).await {
@@ -1442,15 +1954,23 @@ pub async fn skin_profile(state: State<'_, GuiState>) -> CmdResult<SkinProfileDa
                     use base64::Engine as _;
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
                         let _ = fs::create_dir_all(&avatar_cache_dir);
-                        let _ = fs::write(&cache_file, bytes);
+                        let _ = fs::write(&cache_png, bytes);
                     }
                 }
                 Some(data_url)
             }
-            Err(_) => read_cached_avatar_data_url(&cache_file),
+            Err(_) => read_cached_avatar_data_url(&cache_png),
         },
-        None => read_cached_avatar_data_url(&cache_file),
+        None => read_cached_avatar_data_url(&cache_png),
     };
+
+    let _ = fs::create_dir_all(&avatar_cache_dir);
+    if let Ok(meta_json) = serde_json::to_string(&CachedSkinProfileDisk {
+        fetched_at_unix: now_unix,
+        profile: profile.clone(),
+    }) {
+        let _ = fs::write(&cache_meta, meta_json);
+    }
 
     Ok(CoreResponse::ok(
         "auth",
@@ -1469,6 +1989,38 @@ fn read_cached_avatar_data_url(path: &Path) -> Option<String> {
     Some(format!("data:image/png;base64,{b64}"))
 }
 
+fn persist_avatar_cache(
+    paths: &wml_core::config::StoragePaths,
+    uuid: &str,
+    profile: &MinecraftSkinProfile,
+    data_url: Option<&str>,
+    clear_png_if_none: bool,
+) {
+    let avatar_cache_dir = paths.cache_dir.join("avatars");
+    let clean_uuid: String = uuid.chars().filter(|c| *c != '-').collect();
+    let cache_png = avatar_cache_dir.join(format!("{clean_uuid}.png"));
+    let cache_meta = avatar_cache_dir.join(format!("{clean_uuid}.json"));
+    let _ = fs::create_dir_all(&avatar_cache_dir);
+
+    if let Some(url) = data_url {
+        if let Some(b64) = url.strip_prefix("data:image/png;base64,") {
+            use base64::Engine as _;
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                let _ = fs::write(&cache_png, bytes);
+            }
+        }
+    } else if clear_png_if_none {
+        let _ = fs::remove_file(&cache_png);
+    }
+
+    if let Ok(meta_json) = serde_json::to_string(&CachedSkinProfileDisk {
+        fetched_at_unix: chrono::Utc::now().timestamp(),
+        profile: profile.clone(),
+    }) {
+        let _ = fs::write(&cache_meta, meta_json);
+    }
+}
+
 #[tauri::command]
 pub async fn skin_upload(
     png_path: String,
@@ -1482,13 +2034,25 @@ pub async fn skin_upload(
         .await
         .map_err(to_core_err)?;
     let var: SkinVariant = variant.parse().map_err(to_core_err)?;
+    let local_png_data_url = read_cached_avatar_data_url(Path::new(&png_path));
     let profile = upload_skin_file(&acc.access_token, Path::new(&png_path), var)
         .await
         .map_err(to_core_err)?;
-    let active_skin_data_url = match profile.active_skin.as_ref() {
-        Some(s) => fetch_texture_data_url(&s.url).await.ok(),
-        None => None,
+    // Prefer the exact uploaded local PNG bytes immediately (zero Mojang CDN lag), falling back to remote fetch.
+    let active_skin_data_url = match local_png_data_url {
+        Some(url) => Some(url),
+        None => match profile.active_skin.as_ref() {
+            Some(s) => fetch_texture_data_url(&s.url).await.ok(),
+            None => None,
+        },
     };
+    persist_avatar_cache(
+        &paths,
+        &acc.uuid,
+        &profile,
+        active_skin_data_url.as_deref(),
+        false,
+    );
     Ok(CoreResponse::ok(
         "auth",
         "skin.upload",
@@ -1515,6 +2079,13 @@ pub async fn skin_reset(state: State<'_, GuiState>) -> CmdResult<SkinProfileData
         Some(s) => fetch_texture_data_url(&s.url).await.ok(),
         None => None,
     };
+    persist_avatar_cache(
+        &paths,
+        &acc.uuid,
+        &profile,
+        active_skin_data_url.as_deref(),
+        true,
+    );
     Ok(CoreResponse::ok(
         "auth",
         "skin.reset",
@@ -1536,6 +2107,7 @@ pub async fn cape_set(cape_id: String, state: State<'_, GuiState>) -> CmdResult<
     let profile = set_active_cape(&acc.access_token, &cape_id)
         .await
         .map_err(to_core_err)?;
+    persist_avatar_cache(&paths, &acc.uuid, &profile, None, false);
     Ok(CoreResponse::ok("auth", "cape.set", profile))
 }
 
@@ -1550,6 +2122,7 @@ pub async fn cape_hide(state: State<'_, GuiState>) -> CmdResult<MinecraftSkinPro
     let profile = hide_active_cape(&acc.access_token)
         .await
         .map_err(to_core_err)?;
+    persist_avatar_cache(&paths, &acc.uuid, &profile, None, false);
     Ok(CoreResponse::ok("auth", "cape.hide", profile))
 }
 
@@ -1616,6 +2189,13 @@ pub async fn wardrobe_apply(
         .await
         .map_err(to_core_err)?;
     let active_skin_data_url = wardrobe_skin_data_url(&skins_dir, &entry).ok();
+    persist_avatar_cache(
+        &paths,
+        &acc.uuid,
+        &profile,
+        active_skin_data_url.as_deref(),
+        false,
+    );
     Ok(CoreResponse::ok(
         "auth",
         "wardrobe.apply",
@@ -1629,11 +2209,37 @@ pub async fn wardrobe_apply(
 // ── Java, Logs & Doctor ──────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn java_list(state: State<'_, GuiState>) -> CmdResult<JavaListPayload> {
+pub async fn java_list(
+    force_refresh: Option<bool>,
+    state: State<'_, GuiState>,
+) -> CmdResult<JavaListPayload> {
+    let force = force_refresh.unwrap_or(false);
     let (config, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
+
+    if !force {
+        if let Ok(guard) = state.java_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return Ok(CoreResponse::ok(
+                    "java",
+                    "list",
+                    JavaListPayload {
+                        default_selection: config.java.selection,
+                        auto_download: config.java.auto_download,
+                        runtimes: cached.clone(),
+                    },
+                ));
+            }
+        }
+    }
+
     let runtimes = tokio::task::spawn_blocking(move || discover_all_javas(&paths))
         .await
         .map_err(|e| to_core_err(WmlError::Launch(format!("Java scan task failed: {e}"))))?;
+
+    if let Ok(mut guard) = state.java_cache.lock() {
+        *guard = Some(runtimes.clone());
+    }
+
     Ok(CoreResponse::ok(
         "java",
         "list",
@@ -1654,9 +2260,13 @@ pub async fn java_add(
     let (_, paths, resolved) = state.load_config_and_paths().map_err(to_core_err)?;
     let dl = state.downloader(&resolved).map_err(to_core_err)?;
     let sink = TauriEventSink::new(app);
-    let (record, _) = install_official_java_runtime(&spec, &paths, &dl, &sink)
-        .await
-        .map_err(to_core_err)?;
+    let (record, _) = run_cancellable(&state, async move {
+        install_official_java_runtime(&spec, &paths, &dl, &sink).await
+    })
+    .await?;
+    if let Ok(mut guard) = state.java_cache.lock() {
+        *guard = None;
+    }
     Ok(CoreResponse::ok("java", "add", record))
 }
 
@@ -1678,6 +2288,9 @@ pub async fn java_use(spec: String, state: State<'_, GuiState>) -> CmdResult<Str
 pub async fn java_remove(spec: String, state: State<'_, GuiState>) -> CmdResult<String> {
     let (_, paths, _) = state.load_config_and_paths().map_err(to_core_err)?;
     let (component, _) = remove_managed_runtime(&paths, &spec).map_err(to_core_err)?;
+    if let Ok(mut guard) = state.java_cache.lock() {
+        *guard = None;
+    }
     Ok(CoreResponse::ok("java", "remove", component))
 }
 
@@ -1702,7 +2315,7 @@ pub async fn log_export(
     };
     let game_dir = inst
         .as_ref()
-        .map(|i| i.game_dir(&paths, config.isolate_versions));
+        .map(|i| resolve_effective_game_dir(i, &paths, &config));
     let bundle = create_error_bundle(
         &paths.logs_dir,
         output_path.as_deref().map(Path::new),

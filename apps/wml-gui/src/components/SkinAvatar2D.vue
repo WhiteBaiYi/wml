@@ -17,6 +17,7 @@ const props = withDefaults(
 )
 
 const canvasRef = ref<HTMLCanvasElement | null>(null)
+let renderSeq = 0
 
 function drawPlaceholder(ctx: CanvasRenderingContext2D, w: number, h: number) {
   ctx.fillStyle = '#1d2c5e'
@@ -37,6 +38,7 @@ function render() {
   const ctx = canvas.getContext('2d')
   if (!ctx) return
 
+  const seq = ++renderSeq
   const w = props.size
   const h = props.size
   canvas.width = w
@@ -51,6 +53,7 @@ function render() {
 
   const img = new Image()
   img.onload = () => {
+    if (seq !== renderSeq) return
     ctx.imageSmoothingEnabled = false
     ctx.clearRect(0, 0, w, h)
     if (props.mode === 'sheet') {
@@ -66,7 +69,10 @@ function render() {
       }
     }
   }
-  img.onerror = () => drawPlaceholder(ctx, w, h)
+  img.onerror = () => {
+    if (seq !== renderSeq) return
+    drawPlaceholder(ctx, w, h)
+  }
   img.src = props.src
 }
 
