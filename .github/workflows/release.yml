@@ -41,10 +41,6 @@ jobs:
             bin: wml
             cross_linux_arm: true
           - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_suffix: macos-x86_64
-            bin: wml
-          - os: macos-latest
             target: aarch64-apple-darwin
             asset_suffix: macos-aarch64
             bin: wml
@@ -140,10 +136,6 @@ jobs:
             asset_suffix: linux-aarch64
             target: ""
             tauri_args: "--bundles deb,appimage"
-          - os: macos-latest
-            asset_suffix: macos-x86_64
-            target: x86_64-apple-darwin
-            tauri_args: "--target x86_64-apple-darwin --bundles dmg"
           - os: macos-latest
             asset_suffix: macos-aarch64
             target: aarch64-apple-darwin
@@ -311,9 +303,9 @@ jobs:
           ## WML ${TAG}
 
           > [!WARNING]
-          > **macOS 版本未经过实机测试**：作者目前没有 macOS 设备，macOS（\`x86_64\` / \`aarch64\`）CLI 与 GUI 发行包由 GitHub Actions 自动编译生成，尚未实机验证。欢迎 macOS 用户测试并通过 Issue 反馈问题！
+          > **macOS 版本未经过实机测试**：作者目前没有 macOS 设备，macOS（\`aarch64\`）CLI 与 GUI 发行包由 GitHub Actions 自动编译生成，尚未实机验证。欢迎 macOS 用户测试并通过 Issue 反馈问题！
           >
-          > **Untested on macOS**: macOS (\`x86_64\` / \`aarch64\`) CLI and GUI builds are compiled automatically via GitHub Actions and have not been tested on physical macOS hardware.
+          > **Untested on macOS**: macOS (\`aarch64\`) CLI and GUI builds are compiled automatically via GitHub Actions and have not been tested on physical macOS hardware.
 
           ### 命令行版 / CLI Packages
           每个 \`.zip\` 压缩包包含可执行文件（\`wml\` / \`wml.exe\`）及 GNU GPL-3.0 许可证（\`LICENSE\`）：
@@ -324,7 +316,6 @@ jobs:
           | Windows | ARM64 (aarch64) | \`wml-${TAG}-windows-aarch64.zip\` | 自动构建 / Auto-built |
           | Linux | x86_64 | \`wml-${TAG}-linux-x86_64.zip\` | 已测试 / Tested |
           | Linux | ARM64 (aarch64) | \`wml-${TAG}-linux-aarch64.zip\` | 自动构建 / Auto-built |
-          | macOS | Intel (x86_64) | \`wml-${TAG}-macos-x86_64.zip\` | **未实机测试 / Untested** |
           | macOS | Apple Silicon (aarch64) | \`wml-${TAG}-macos-aarch64.zip\` | **未实机测试 / Untested** |
 
           ### 桌面图形版 / Desktop GUI Packages (\`-<os>-<arch>-gui\`)
@@ -334,7 +325,6 @@ jobs:
           | Windows | x86_64 | \`wml-${TAG}-windows-x86_64-gui-setup.exe\` / \`.msi\` / \`.zip\` | 已测试 / Tested |
           | Linux | x86_64 | \`wml-${TAG}-linux-x86_64-gui.AppImage\` / \`.deb\` | 自动构建 / Auto-built |
           | Linux | ARM64 (aarch64) | \`wml-${TAG}-linux-aarch64-gui.AppImage\` / \`.deb\` | 自动构建 / Auto-built |
-          | macOS | Intel (x86_64) | \`wml-${TAG}-macos-x86_64-gui.dmg\` | **未实机测试 / Untested** |
           | macOS | Apple Silicon (aarch64) | \`wml-${TAG}-macos-aarch64-gui.dmg\` | **未实机测试 / Untested** |
 
           > [!NOTE]
